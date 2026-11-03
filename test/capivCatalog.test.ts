@@ -6,6 +6,8 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const officialUrl = 'https://datos.gob.ar/api/3/action/package_show?id=energia-produccion-petroleo-gas-por-pozo-capitulo-iv';
+// Direct/on-prem access currently resolves the sector identifier, unlike Azure.
+const directOfficialUrl = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo';
 // Synthetic, offline CKAN fixture. Resource URLs remain on the Energia domain.
 const wellsUrl = 'https://datos.energia.gob.ar/dataset/produccion-de-petroleo-y-gas-por-pozo/resource/fixture/download/pozos.csv';
 const catalog = {
@@ -82,9 +84,9 @@ describe('official CapIV catalog', () => {
     expect(response.body).toBe('No se pudo consultar el índice oficial: catálogo oficial HTTP 404');
   });
 
-  it('loads areas through the no-proxy frontend fallback using the national catalog identifier', async () => {
+  it('preserves the direct-access identifier in the no-proxy frontend fallback', async () => {
     const remoteFetch = vi.fn<typeof fetch>(async (input) => {
-      if (String(input) === officialUrl) return Response.json(catalog);
+      if (String(input) === directOfficialUrl) return Response.json(catalog);
       if (String(input) === wellsUrl) {
         return new Response('cod_area,area,provincia,cuenca,empresa\nTEST,Fixture area,Fixture province,Fixture basin,Fixture company\n');
       }
@@ -98,13 +100,13 @@ describe('official CapIV catalog', () => {
       areaId: 'TEST', areaName: 'Fixture area', province: 'Fixture province',
       basin: 'Fixture basin', companies: ['Fixture company'],
     }]);
-    expect(remoteFetch.mock.calls.map(([url]) => String(url))).toEqual([officialUrl, wellsUrl]);
+    expect(remoteFetch.mock.calls.map(([url]) => String(url))).toEqual([directOfficialUrl, wellsUrl]);
   });
 
   it.each(['proxy/scripts/mirror-capiv.py', 'scripts/sync-production-cache.ps1'])(
-    '%s uses the same national catalog URL', (filename) => {
+    '%s preserves the working direct-access catalog URL', (filename) => {
       const source = readFileSync(resolve(filename), 'utf8');
-      expect(source).toContain(`= '${officialUrl}'`);
+      expect(source).toContain(`= '${directOfficialUrl}'`);
     },
   );
 });
