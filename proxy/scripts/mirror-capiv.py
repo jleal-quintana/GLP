@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
+DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=energia-produccion-petroleo-gas-por-pozo-capitulo-iv'
 USER_AGENT = 'Quintana-CapIV-Mirror/1.0'
 UPLOAD_WORKERS = 8
 

@@ -5,7 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$datasetUrl = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
+$datasetUrl = 'https://datos.gob.ar/api/3/action/package_show?id=energia-produccion-petroleo-gas-por-pozo-capitulo-iv'
 $accountName = 'capivproxyqe'
 $resourceGroup = 'rrhh-portal-rg'
 $containerName = 'production-cache'

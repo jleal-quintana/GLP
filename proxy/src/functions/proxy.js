@@ -8,7 +8,7 @@ const ALLOWED_ORIGINS = new Set([
   'https://jleal-quintana.github.io',
   'https://localhost:3002',
 ]);
-const DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo';
+const DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=energia-produccion-petroleo-gas-por-pozo-capitulo-iv';
 const PRODUCTION_CONTAINER = 'production-cache';
 let catalogCache;
 let datasetCache;
