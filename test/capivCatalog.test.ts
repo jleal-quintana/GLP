@@ -6,8 +6,8 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const officialUrl = 'https://datos.gob.ar/api/3/action/package_show?id=energia-produccion-petroleo-gas-por-pozo-capitulo-iv';
-// Direct/on-prem access currently resolves the sector identifier, unlike Azure.
-const directOfficialUrl = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo';
+// Direct/on-prem access queries Secretaría de Energía CKAN directly so resource URLs stay live.
+const directOfficialUrl = 'https://datos.energia.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo';
 // Synthetic, offline CKAN fixture. Resource URLs remain on the Energia domain.
 const wellsUrl = 'https://datos.energia.gob.ar/dataset/produccion-de-petroleo-y-gas-por-pozo/resource/fixture/download/pozos.csv';
 const catalog = {

@@ -34,7 +34,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
+DATASET_URL = 'https://datos.energia.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
+FALLBACK_DATASET_URL = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
 USER_AGENT = 'Quintana-CapIV-Mirror/1.0'
 UPLOAD_WORKERS = 8
 
@@ -70,8 +71,13 @@ def newest(resources):
 
 def discover_resources():
     """Same selection rules as discoverCapivResources() in src/services/capiv.ts."""
-    with http_get(DATASET_URL) as response:
-        dataset = json.load(response)
+    try:
+        with http_get(DATASET_URL) as response:
+            dataset = json.load(response)
+    except Exception as primary_error:
+        log(f'WARN catálogo primario ({DATASET_URL}): {primary_error}; probando fallback')
+        with http_get(FALLBACK_DATASET_URL) as response:
+            dataset = json.load(response)
     resources = [r for r in dataset['result']['resources'] if str(r.get('format', '')).upper() == 'CSV']
     wells = newest([r for r in resources if normalize(r.get('name')) == 'capitulo iv pozos'])
     if not wells:

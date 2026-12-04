@@ -1,11 +1,11 @@
-param(
+﻿param(
   [int]$StartYear = 2006,
   [int]$EndYear = (Get-Date).Year,
   [switch]$RefreshCurrentYear
 )
 
 $ErrorActionPreference = 'Stop'
-$datasetUrl = 'https://datos.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
+$datasetUrl = 'https://datos.energia.gob.ar/api/3/action/package_show?id=produccion-de-petroleo-y-gas-por-pozo'
 $accountName = 'capivproxyqe'
 $resourceGroup = 'rrhh-portal-rg'
 $containerName = 'production-cache'

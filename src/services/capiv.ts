@@ -12,7 +12,7 @@ import {
   throwIfCancelled,
 } from './http';
 
-const API_ACTION_URL = 'https://datos.gob.ar/api/3/action';
+const API_ACTION_URL = 'https://datos.energia.gob.ar/api/3/action';
 const DATASET_ID = 'produccion-de-petroleo-y-gas-por-pozo';
 const CATALOG_STORAGE_KEY = 'capiv:area-catalog:v1';
 const RESOURCE_CATALOG_TTL_MS = 15 * 60 * 1000;
