@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildDatabaseMatrix, nextAvailableDataSheetName, rangesOverlap, type DownloadedArea } from '../src/excel/databaseSheet';
+import { buildDatabaseMatrix, ensureUniqueTableName, nextAvailableDataSheetName, rangesOverlap, type DownloadedArea } from '../src/excel/databaseSheet';
 
 const download: DownloadedArea = {
   plan: {
@@ -75,5 +75,10 @@ describe('base de datos de salida', () => {
       { areaId: 'CMOE', areaName: 'Cerro Mollar Oeste' },
       { areaId: 'EFO', areaName: 'El Fortín' },
     ]).length).toBeLessThanOrEqual(31);
+  });
+
+  it('deduplica nombres de tabla a nivel libro para evitar colisiones', () => {
+    const existing = new Set(['capiv_datos_hoja1_a1', 'capiv_datos_hoja1_a1_2']);
+    expect(ensureUniqueTableName('CapIV_Datos_Hoja1_A1', existing)).toBe('CapIV_Datos_Hoja1_A1_3');
   });
 });

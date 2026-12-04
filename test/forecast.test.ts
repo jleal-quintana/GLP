@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_DECLINE, evaluateForecast, forecastFormula, lastNonMissing, nextMonth, resolveAreaParams } from '../src/domain/forecast';
+import { addMonths, DEFAULT_DECLINE, evaluateForecast, forecastFormula, lastNonMissing, nextMonth, resolveAreaParams } from '../src/domain/forecast';
 import type { ForecastDefaults, MonthlyAggregate } from '../src/models/types';
 
 function month(date: string, oil: number, missing = false): MonthlyAggregate {
@@ -36,8 +36,10 @@ describe('forecast projection', () => {
     expect(evaluateForecast('Declinación Hip.', 100, 0.12, 0.7, 1)).toBeCloseTo(89.117, 3);
   });
 
-  it('moves a published month to the next projection month', () => {
+  it('moves a published month to the next projection month without timezone drift', () => {
     expect(nextMonth('2025-12-01')).toBe('2026-01-01');
+    expect(addMonths('2025-10-01', 5)).toBe('2026-03-01');
+    expect(addMonths('2025-01-01', 24)).toBe('2027-01-01');
   });
 
   it('can express RGP gas as a function of the current oil forecast row', () => {

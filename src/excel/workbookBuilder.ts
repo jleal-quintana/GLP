@@ -6,22 +6,26 @@ import type {
   DataOutputTarget,
   MissingMonthsDecisionHandler,
   MonthlyAggregate,
-  WorkbookAreaData,
   OverwriteDecisionHandler,
+  ProductionRecord,
+  WorkbookAreaData,
 } from '../models/types';
 import { normalizeAssetGroups } from '../domain/assets';
-import { evaluateForecast, lastNonMissing, resolveForecastMethods } from '../domain/forecast';
-import { aggregateMonthly, countProductionResources, fetchAreaProduction } from '../services/capiv';
-import { appendDebug, createDebugEntry } from './debugSheet';
+import { addMonths, evaluateForecast, lastNonMissing, resolveAreaParams } from '../domain/forecast';
+import { aggregateMonthly, countProductionResources, fetchAreasProduction } from '../services/capiv';
+import { CapivError } from '../services/errors';
+import { throwIfCancelled } from '../services/http';
 import { writeAreaForecastSheets } from './areaSheets';
 import { writeDatabaseTable } from './databaseSheet';
-import { appendDownloadLedgerEvent, ensureDownloadLedger } from './downloadLedger';
-import { areaSheetNames, assetSheetName, SUMMARY_SHEET, STATE_SHEET } from './names';
-import { addLineChart, getOrAddSheet, writeMatrix, writeTable, writeTitle } from './sheetLayout';
+import { DebugBuffer } from './debugSheet';
+import { appendDownloadLedgerBatch, type LedgerEntry } from './downloadLedger';
+import { areaSheetNames, assetSheetName, STATE_SHEET, SUMMARY_SHEET } from './names';
+import { addLineChart, getOrAddSheet, safeFreezeRows, withSuspendedCalculation, writeMatrix, writeTable, writeTitle } from './sheetLayout';
 import { readSavedWorkbookPlans } from './workbookState';
 
 interface BuildResult extends WorkbookAreaData {
   summary: SummaryMonthly[];
+  pronoRowCount: number;
 }
 
 interface SummaryMonthly {
@@ -40,14 +44,20 @@ export interface BuildForecastOptions {
 
 export async function downloadWorkbookData(
   plans: AreaWorkbookPlan[],
-  output: DataOutputTarget,
+  outputOrFactory: DataOutputTarget | (() => Promise<DataOutputTarget>),
   onProgress?: BuildProgressHandler,
   onMissingMonths?: MissingMonthsDecisionHandler,
   onOverwrite?: OverwriteDecisionHandler,
-): Promise<void> {
+  signal?: AbortSignal,
+  onPhaseChange?: (phase: 'downloading' | 'writing') => void,
+): Promise<DataOutputTarget> {
+  const debug = new DebugBuffer();
+  const ledgerEntries: LedgerEntry[] = [];
   const saved = await readSavedWorkbookPlans();
   const total = estimateWorkUnits(plans);
   let completed = 0;
+  const planByAreaId = new Map(plans.map((plan, idx) => [plan.selection.areaId, { plan, areaIndex: idx + 1 }]));
+
   const report = (message: string, plan?: AreaWorkbookPlan, areaIndex?: number, increment = 0) => {
     completed = Math.min(total, completed + increment);
     onProgress?.({
@@ -61,37 +71,59 @@ export async function downloadWorkbookData(
     });
   };
 
-  report('Iniciando workbook');
-  await appendDebug(createDebugEntry('Inicio', 'info', `Areas seleccionadas: ${plans.map((p) => p.selection.areaId).join(', ')}`));
+  const startedAt = Date.now();
+  onPhaseChange?.('downloading');
+  report(`Descargando ${plans.length} ${plans.length === 1 ? 'área' : 'áreas'} en paralelo…`);
+  debug.push('Inicio', 'info', `Áreas seleccionadas (${plans.length}): ${plans.map((p) => p.selection.areaId).join(', ')}`);
 
-  const results: Array<{ plan: AreaWorkbookPlan; data: WorkbookAreaData; records: import('../models/types').ProductionRecord[] }> = [];
-  for (const [index, plan] of plans.entries()) {
-    const areaIndex = index + 1;
-    const startYear = plan.override?.startYear ?? plan.selection.startYearOverride ?? plan.defaults.startYear;
-    try {
-      report(`Area ${areaIndex}/${plans.length}: ${plan.selection.areaId} desde ${startYear}`, plan, areaIndex);
-      await appendDebug(createDebugEntry(plan.selection.areaId, 'info', `Descarga desde ${startYear}`));
-      await ensureDownloadLedger(plan);
-      const records = await fetchAreaProduction(
-        plan.selection,
-        startYear,
-        async (message) => {
-          report(message, plan, areaIndex, message.startsWith('Descargado ') ? 1 : 0);
-          await appendDebug(createDebugEntry(plan.selection.areaId, 'info', message));
-        },
-        async (event) => {
-          await appendDownloadLedgerEvent(plan, event);
-        },
-      );
+  try {
+    throwIfCancelled(signal);
+    const requests = plans.map((plan) => ({
+      area: plan.selection,
+      startYear: plan.override?.startYear ?? plan.selection.startYearOverride ?? plan.defaults.startYear,
+    }));
+
+    const recordsByArea = await fetchAreasProduction(requests, {
+      signal,
+      onStep: (areaId, message, completedYear) => {
+        const entry = planByAreaId.get(areaId);
+        report(message, entry?.plan, entry?.areaIndex, completedYear ? 1 : 0);
+        debug.push(areaId, 'info', message);
+      },
+      onEvent: (areaId, event) => {
+        if (event.type !== 'resource_completed') return;
+        const entry = planByAreaId.get(areaId);
+        if (entry) {
+          ledgerEntries.push({ plan: entry.plan, event, timestamp: new Date().toISOString() });
+        }
+      },
+    });
+
+    throwIfCancelled(signal);
+    const downloadSecs = ((Date.now() - startedAt) / 1000).toFixed(1);
+    debug.push('Descarga', 'ok', `Descarga completa en ${downloadSecs} s`);
+
+    const results: Array<{ plan: AreaWorkbookPlan; data: WorkbookAreaData; records: ProductionRecord[] }> = [];
+    for (const [index, plan] of plans.entries()) {
+      throwIfCancelled(signal);
+      const areaIndex = index + 1;
+      const startYear = plan.override?.startYear ?? plan.selection.startYearOverride ?? plan.defaults.startYear;
+      const records = recordsByArea.get(plan.selection.areaId) ?? [];
       if (records.length === 0) {
-        throw new Error(`No se encontraron registros para ${plan.selection.areaId} desde ${startYear}.`);
+        throw new CapivError({
+          origin: 'data',
+          title: `Sin registros publicados para ${plan.selection.areaId}`,
+          detail: `Capítulo IV no tiene registros de producción para ${plan.selection.areaName} (${plan.selection.areaId}) desde ${startYear}. Probá con un año de inicio anterior o revisá otra área.`,
+          technical: `0 records for ${plan.selection.areaId} >= ${startYear}`,
+          retryable: false,
+        });
       }
-      report(`Filtrando registros ${plan.selection.areaId}: ${records.length} pozo-mes`, plan, areaIndex, 1);
-      await appendDebug(createDebugEntry(plan.selection.areaId, 'ok', `Registros pozo-mes descargados: ${records.length}`));
+
+      report(`Armando serie mensual ${plan.selection.areaId}: ${records.length.toLocaleString('es-AR')} pozo-mes`, plan, areaIndex, 2);
+      debug.push(plan.selection.areaId, 'ok', `Registros pozo-mes descargados: ${records.length}`);
 
       const monthly = aggregateMonthly(records, startYear);
-      report(`Armando serie mensual ${plan.selection.areaId}: ${monthly.length} meses`, plan, areaIndex, 1);
-      await appendDebug(createDebugEntry(plan.selection.areaId, 'ok', `Serie mensual armada: ${monthly.length} meses`));
+      debug.push(plan.selection.areaId, 'ok', `Serie mensual armada: ${monthly.length} meses`);
 
       const middleWarnings = monthly
         .filter((m) => m.missingKind === 'middle')
@@ -99,8 +131,8 @@ export async function downloadWorkbookData(
       const leadingMissing = monthly.filter((m) => m.missingKind === 'leading').length;
       let middleMissingPolicy: 'blank' | 'zero' = 'blank';
       if (middleWarnings.length > 0) {
-        await appendDebug(createDebugEntry(plan.selection.areaId, 'warning', `Se pide decision por faltantes intermedios: ${middleWarnings.join(', ')}`));
-        report(`Esperando decision por faltantes ${plan.selection.areaId}`, plan, areaIndex);
+        debug.push(plan.selection.areaId, 'warning', `Se pide decisión por faltantes intermedios: ${middleWarnings.join(', ')}`);
+        report(`Esperando decisión por faltantes en ${plan.selection.areaId}`, plan, areaIndex);
         middleMissingPolicy = onMissingMonths
           ? await onMissingMonths({
               areaId: plan.selection.areaId,
@@ -108,45 +140,66 @@ export async function downloadWorkbookData(
               months: middleWarnings,
             })
           : 'blank';
-        await appendDebug(createDebugEntry(plan.selection.areaId, 'info', `Decision faltantes intermedios: ${middleMissingPolicy}`));
+        throwIfCancelled(signal);
+        debug.push(plan.selection.areaId, 'info', `Decisión faltantes intermedios: ${middleMissingPolicy}`);
       }
-      const warnings = middleWarnings;
       if (leadingMissing > 0) {
-        await appendDebug(createDebugEntry(plan.selection.areaId, 'info', `${leadingMissing} meses iniciales sin dato completados con 0`));
+        debug.push(plan.selection.areaId, 'info', `${leadingMissing} meses iniciales sin dato completados con 0`);
       }
-      if (warnings.length > 0) {
-        await appendDebug(createDebugEntry(plan.selection.areaId, 'warning', `Meses intermedios faltantes: ${warnings.join(', ')}. Politica: ${middleMissingPolicy}`));
+      if (middleWarnings.length > 0) {
+        debug.push(plan.selection.areaId, 'warning', `Meses intermedios faltantes: ${middleWarnings.join(', ')}. Política: ${middleMissingPolicy}`);
       }
       report(`Preparando base ${plan.selection.areaId}`, plan, areaIndex, 1);
-      const data = {
-        areaId: plan.selection.areaId,
-        areaName: plan.selection.areaName,
-        monthly,
-        warnings,
-        middleMissingPolicy,
-      } satisfies WorkbookAreaData;
-      results.push({ plan, data, records });
-    } catch (error) {
-      const detail = error instanceof Error ? error.stack ?? error.message : String(error);
-      await appendDebug(createDebugEntry(plan.selection.areaId, 'error', detail));
-      throw error;
+      results.push({
+        plan,
+        data: {
+          areaId: plan.selection.areaId,
+          areaName: plan.selection.areaName,
+          monthly,
+          warnings: middleWarnings,
+          middleMissingPolicy,
+        },
+        records,
+      });
     }
-  }
 
-  report('Escribiendo tabla en la celda elegida', undefined, undefined, 1);
-  const written = await writeDatabaseTable(output, results, onOverwrite);
-  await appendDebug(createDebugEntry('Base de datos', 'ok', `${written.rowCount} filas escritas en ${written.rangeAddress}`));
-  report('Guardando datos del workbook', undefined, undefined, 1);
-  await appendDebug(createDebugEntry(STATE_SHEET, 'info', 'Guardando estado oculto'));
-  const mergedPlans = mergePlans(saved?.plans ?? [], plans);
-  const mergedData = mergeData(saved?.data ?? [], results.map((result) => result.data));
-  await writeState(mergedPlans, mergedData, {
-    dataSavedAt: new Date().toISOString(),
-    forecastSavedAt: saved?.forecastSavedAt,
-  }, output, saved?.assetGroups);
-  await appendDebug(createDebugEntry(STATE_SHEET, 'ok', 'Estado guardado'));
-  report('Datos actualizados', undefined, undefined, total - completed);
-  await appendDebug(createDebugEntry('Fin datos', 'ok', 'Descarga de datos completada'));
+    throwIfCancelled(signal);
+    onPhaseChange?.('writing');
+    const output = typeof outputOrFactory === 'function' ? await outputOrFactory() : outputOrFactory;
+
+    report('Escribiendo tabla en Excel…', undefined, undefined, 1);
+    const written = await writeDatabaseTable(output, results, onOverwrite);
+    debug.push('Base de datos', 'ok', `${written.rowCount} filas escritas en ${written.rangeAddress}`);
+
+    if (ledgerEntries.length > 0) {
+      try {
+        await appendDownloadLedgerBatch(ledgerEntries);
+      } catch (ledgerError) {
+        const detail = ledgerError instanceof Error ? ledgerError.message : String(ledgerError);
+        debug.push('CapIV_Descarga', 'warning', `No se pudo escribir trazabilidad de descarga: ${detail}`);
+      }
+    }
+
+    report('Guardando estado del libro…', undefined, undefined, 1);
+    const mergedPlans = mergePlans(saved?.plans ?? [], plans);
+    const mergedData = mergeData(saved?.data ?? [], results.map((result) => result.data));
+    await writeState(mergedPlans, mergedData, {
+      dataSavedAt: new Date().toISOString(),
+      forecastSavedAt: saved?.forecastSavedAt,
+    }, output, saved?.assetGroups);
+    debug.push(STATE_SHEET, 'ok', 'Estado guardado');
+
+    const totalSecs = ((Date.now() - startedAt) / 1000).toFixed(1);
+    report(`Datos actualizados en ${totalSecs} s`, undefined, undefined, total - completed);
+    debug.push('Fin datos', 'ok', `Descarga y escritura completadas en ${totalSecs} s`);
+    return output;
+  } catch (error) {
+    const detail = error instanceof Error ? error.stack ?? error.message : String(error);
+    debug.push('Descarga', 'error', detail);
+    throw error;
+  } finally {
+    await debug.flush();
+  }
 }
 
 export async function buildForecastWorkbook(
@@ -156,9 +209,16 @@ export async function buildForecastWorkbook(
 ): Promise<void> {
   const saved = await readSavedWorkbookPlans();
   if (!saved || saved.data.length === 0) {
-    throw new Error('No hay datos descargados en este libro. Completá primero el flujo Datos.');
+    throw new CapivError({
+      origin: 'data',
+      title: 'No hay datos descargados en este libro',
+      detail: 'Completá primero el flujo Datos antes de generar pronósticos.',
+      technical: 'Empty _CapIV_State',
+      retryable: false,
+    });
   }
 
+  const debug = new DebugBuffer();
   const total = plans.length * 3 + 2;
   let completed = 0;
   const report = (message: string, plan?: AreaWorkbookPlan, areaIndex?: number, increment = 0) => {
@@ -174,37 +234,63 @@ export async function buildForecastWorkbook(
     });
   };
 
+  const startedAt = Date.now();
   report('Leyendo datos del libro');
-  await appendDebug(createDebugEntry('Inicio pronósticos', 'info', `Áreas: ${plans.map((plan) => plan.selection.areaId).join(', ')}`));
-  const results: BuildResult[] = [];
-  for (const [index, plan] of plans.entries()) {
-    const areaIndex = index + 1;
-    const data = saved.data.find((item) => item.areaId === plan.selection.areaId);
-    if (!data) throw new Error(`No hay datos descargados para ${plan.selection.areaId}.`);
+  debug.push('Inicio pronósticos', 'info', `Áreas: ${plans.map((plan) => plan.selection.areaId).join(', ')}`);
 
-    report(`Preparando pronóstico ${plan.selection.areaId}`, plan, areaIndex, 1);
-    const summary = buildAreaSummary(plan, data.monthly, data.middleMissingPolicy);
-    await writeAreaForecastSheets(plan, data.monthly, data.middleMissingPolicy, options.applyOverrideFields?.[plan.selection.areaId]);
-    report(`Pronóstico escrito ${plan.selection.areaId}`, plan, areaIndex, 1);
-    results.push({ ...data, summary });
-    await appendDebug(createDebugEntry(plan.selection.areaId, 'ok', `Pronóstico generado: ${summary.length} meses`));
-    report(`Área ${plan.selection.areaId} completada`, plan, areaIndex, 1);
+  try {
+    await withSuspendedCalculation(async () => {
+      const results: BuildResult[] = [];
+      for (const [index, plan] of plans.entries()) {
+        const areaIndex = index + 1;
+        const data = saved.data.find((item) => item.areaId === plan.selection.areaId);
+        if (!data) throw new Error(`No hay datos descargados para ${plan.selection.areaId}.`);
+
+        report(`Preparando pronóstico ${plan.selection.areaId}`, plan, areaIndex, 1);
+        const summary = buildAreaSummary(plan, data.monthly, data.middleMissingPolicy);
+        const pronoRowCount = data.monthly.length + (data.monthly.length > 0 ? plan.defaults.horizonYears * 12 : 0);
+        await writeAreaForecastSheets(
+          plan,
+          data.monthly,
+          data.middleMissingPolicy,
+          options.applyOverrideFields?.[plan.selection.areaId],
+          debug,
+        );
+        report(`Pronóstico escrito ${plan.selection.areaId}`, plan, areaIndex, 1);
+        results.push({ ...data, summary, pronoRowCount });
+        debug.push(plan.selection.areaId, 'ok', `Pronóstico generado: ${summary.length} meses`);
+        report(`Área ${plan.selection.areaId} completada`, plan, areaIndex, 1);
+      }
+
+      report('Escribiendo resumen consolidado', undefined, undefined, 1);
+      await loggedStep(debug, 'Resumen consolidado', () => writeSummary(results, debug));
+      const assetGroups = normalizeAssetGroups(options.assetGroups ?? saved.assetGroups, results.map((result) => result.areaId));
+      await loggedStep(debug, 'Resumen de activos', () => writeAssetSummaries(results, saved.assetGroups, assetGroups, debug));
+      const forecastSavedAt = new Date().toISOString();
+      await loggedStep(debug, 'Estado del libro', () => writeState(
+        mergePlans(saved.plans, plans),
+        saved.data,
+        { dataSavedAt: saved.dataSavedAt, forecastSavedAt },
+        saved.dataOutput,
+        assetGroups,
+      ));
+    });
+
+    await Excel.run(async (context) => {
+      context.workbook.worksheets.getItem(SUMMARY_SHEET).activate();
+      await context.sync();
+    }).catch(() => undefined);
+
+    const totalSecs = ((Date.now() - startedAt) / 1000).toFixed(1);
+    report(`Pronósticos actualizados en ${totalSecs} s`, undefined, undefined, total - completed);
+    debug.push('Fin pronósticos', 'ok', `Pronósticos y resumen actualizados en ${totalSecs} s`);
+  } catch (error) {
+    const detail = error instanceof Error ? error.stack ?? error.message : String(error);
+    debug.push('Pronósticos', 'error', detail);
+    throw error;
+  } finally {
+    await debug.flush();
   }
-
-  report('Escribiendo resumen consolidado', undefined, undefined, 1);
-  await loggedStep('Resumen consolidado', () => writeSummary(results));
-  const assetGroups = normalizeAssetGroups(options.assetGroups ?? saved.assetGroups, results.map((result) => result.areaId));
-  await loggedStep('Resumen de activos', () => writeAssetSummaries(results, saved.assetGroups, assetGroups));
-  const forecastSavedAt = new Date().toISOString();
-  await loggedStep('Estado del libro', () => writeState(mergePlans(saved.plans, plans), saved.data, { dataSavedAt: saved.dataSavedAt, forecastSavedAt }, saved.dataOutput, assetGroups));
-  // Terminar mostrando el resumen consolidado (las hojas de activos se activan
-  // al escribirse). Cosmético: si falla no aborta la generación.
-  await Excel.run(async (context) => {
-    context.workbook.worksheets.getItem(SUMMARY_SHEET).activate();
-    await context.sync();
-  }).catch(() => undefined);
-  report('Pronósticos actualizados', undefined, undefined, total - completed);
-  await appendDebug(createDebugEntry('Fin pronósticos', 'ok', 'Pronósticos y resumen actualizados'));
 }
 
 export async function buildWorkbook(
@@ -218,7 +304,7 @@ export async function buildWorkbook(
 }
 
 function estimateWorkUnits(plans: AreaWorkbookPlan[]): number {
-  const perAreaFixedSteps = 4;
+  const perAreaFixedSteps = 3;
   const globalSteps = 2;
   return plans.reduce((total, plan) => {
     const startYear = plan.override?.startYear ?? plan.selection.startYearOverride ?? plan.defaults.startYear;
@@ -226,14 +312,14 @@ function estimateWorkUnits(plans: AreaWorkbookPlan[]): number {
   }, globalSteps);
 }
 
-async function loggedStep(step: string, action: () => Promise<void>): Promise<void> {
-  await appendDebug(createDebugEntry(step, 'info', `Escribiendo ${step}`));
+async function loggedStep(debug: DebugBuffer, step: string, action: () => Promise<void>): Promise<void> {
+  debug.push(step, 'info', `Escribiendo ${step}`);
   try {
     await action();
-    await appendDebug(createDebugEntry(step, 'ok', `${step} listo`));
+    debug.push(step, 'ok', `${step} listo`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    await appendDebug(createDebugEntry(step, 'error', `Fallo ${step}: ${detail}`));
+    debug.push(step, 'error', `Fallo ${step}: ${detail}`);
     throw error;
   }
 }
@@ -250,13 +336,14 @@ function mergeData(existing: WorkbookAreaData[], replacements: WorkbookAreaData[
   return [...byArea.values()];
 }
 
-async function writeSummary(results: BuildResult[]): Promise<void> {
+async function writeSummary(results: BuildResult[], debug: DebugBuffer): Promise<void> {
   await writeSummarySheet(
     SUMMARY_SHEET,
     'Resumen consolidado de áreas',
     'Suma de históricos y proyecciones individuales',
     results,
     'Resumen Areas',
+    debug,
   );
 }
 
@@ -264,18 +351,25 @@ async function writeAssetSummaries(
   results: BuildResult[],
   previousGroups: AssetGroup[],
   groups: AssetGroup[],
+  debug: DebugBuffer,
 ): Promise<void> {
   const activeNames = new Set(groups.map((group) => assetSheetName(group.name)));
   await Excel.run(async (context) => {
-    for (const group of previousGroups) {
-      const name = assetSheetName(group.name);
-      if (activeNames.has(name)) continue;
-      const sheet = context.workbook.worksheets.getItemOrNullObject(name);
-      sheet.load('isNullObject');
+    const toCheck = previousGroups
+      .map((group) => assetSheetName(group.name))
+      .filter((name) => !activeNames.has(name))
+      .map((name) => {
+        const sheet = context.workbook.worksheets.getItemOrNullObject(name);
+        sheet.load('isNullObject');
+        return sheet;
+      });
+    if (toCheck.length > 0) {
       await context.sync();
-      if (!sheet.isNullObject) sheet.delete();
+      for (const sheet of toCheck) {
+        if (!sheet.isNullObject) sheet.delete();
+      }
+      await context.sync();
     }
-    await context.sync();
   });
   for (const group of groups) {
     const included = results.filter((result) => group.areaIds.includes(result.areaId));
@@ -287,6 +381,7 @@ async function writeAssetSummaries(
         `Suma de ${included.length} ${included.length === 1 ? 'concesión' : 'concesiones'} pronosticadas por separado`,
         included,
         `Activo ${group.name}`,
+        debug,
         group.name,
       );
     } catch (error) {
@@ -302,13 +397,11 @@ async function writeSummarySheet(
   subtitle: string,
   results: BuildResult[],
   tableLabel: string,
+  debug: DebugBuffer,
   chartPrefix?: string,
 ): Promise<void> {
   const softWarnings: string[] = [];
   await Excel.run(async (context) => {
-    // Syncs intermedios: atribuyen un fallo a la etapa exacta en la hoja Debug
-    // y evitan acumular todo el resumen (tablas + fórmulas + gráficos) en un
-    // solo batch, que con muchas áreas puede tirar un error interno de Excel.
     const checkpoint = async (label: string) => {
       try {
         await context.sync();
@@ -317,8 +410,6 @@ async function writeSummarySheet(
         throw new Error(`${label}: ${detail}`);
       }
     };
-    // Variante para etapas cosméticas: un fallo queda como warning en Debug
-    // sin abortar la generación.
     const softCheckpoint = async (label: string) => {
       try {
         await context.sync();
@@ -351,15 +442,10 @@ async function writeSummarySheet(
     writeTable(sheet, 'A4:G4', headers, rows, tableLabel);
     await checkpoint('Tabla de áreas');
     await writeConsolidatedMonthly(sheet, results, checkpoint, softCheckpoint, chartPrefix);
-    // freezeRows tira GeneralException si la hoja no está activa (bug conocido
-    // de Office.js): las hojas de área se recrean y quedan activas, pero esta
-    // persiste entre corridas, así que hay que activarla antes.
-    sheet.activate();
-    sheet.freezePanes.freezeRows(14);
-    await softCheckpoint('Inmovilizar paneles');
+    await safeFreezeRows(context, sheet, 14);
   });
   for (const warning of softWarnings) {
-    await appendDebug(createDebugEntry(sheetName, 'warning', warning));
+    debug.push(sheetName, 'warning', warning);
   }
 }
 
@@ -380,7 +466,7 @@ async function writeState(
 }
 
 function writeWorkbookState(sheet: Excel.Worksheet, state: unknown): void {
-  const serialized = JSON.stringify(state, null, 2);
+  const serialized = JSON.stringify(state);
   const chunkSize = 30000;
   const rows: string[][] = [];
   for (let index = 0; index < serialized.length; index += chunkSize) {
@@ -462,11 +548,15 @@ function writeSummaryChartSource(
   return sheet.getRangeByIndexes(13, startColumn, rowCount + 1, 2);
 }
 
-function consolidatedFormula(results: BuildResult[], summaryRow: number, valueColumns: number[]): string {
+export function consolidatedFormula(
+  results: Array<{ areaId: string; pronoRowCount: number }>,
+  summaryRow: number,
+  valueColumns: number[],
+): string {
   const terms: string[] = [];
   for (const result of results) {
     const pronoName = areaSheetNames(result.areaId).prono.replace(/'/g, "''");
-    const lastRow = 12 + result.summary.length;
+    const lastRow = 12 + result.pronoRowCount;
     for (const columnIndex of valueColumns) {
       const column = excelColumn(columnIndex);
       terms.push(`SUMIF('${pronoName}'!$A$13:$A$${lastRow},$A${summaryRow},'${pronoName}'!$${column}$13:$${column}$${lastRow})`);
@@ -504,22 +594,21 @@ function buildAreaSummary(
   const last = monthly.at(-1);
   if (!last) return rows;
 
-  const methods = resolveForecastMethods(plan);
-  const start = new Date(`${last.date}T00:00:00`);
+  const areaParams = resolveAreaParams(plan.defaults, plan.override);
   const months = plan.defaults.horizonYears * 12;
   const lastOil = lastNonMissing(monthly, 'oil');
   const lastGas = lastNonMissing(monthly, 'gas');
   const lastGross = lastNonMissing(monthly, 'gross');
   const rgp = (lastGas / Math.max(lastOil, 1)) * 1000;
   for (let i = 1; i <= months; i++) {
-    const date = new Date(start);
-    date.setMonth(date.getMonth() + i);
     const t = i / 12;
-    const oil = evaluateForecast(methods.oilMethod, lastOil, 0.12, 0.7, t);
-    const gas = methods.gasMethod === 'RGP' ? (rgp * oil) / 1000 : evaluateForecast(methods.gasMethod, lastGas, 0.12, 0.7, t);
-    const gross = evaluateForecast(methods.grossMethod, lastGross, 0.12, 0.7, t);
+    const oil = evaluateForecast(areaParams.oilMethod, lastOil, areaParams.oilDi, areaParams.oilB, t);
+    const gas = areaParams.gasMethod === 'RGP'
+      ? (rgp * oil) / 1000
+      : evaluateForecast(areaParams.gasMethod, lastGas, areaParams.gasDi, areaParams.gasB, t);
+    const gross = evaluateForecast(areaParams.grossMethod, lastGross, areaParams.grossDi, areaParams.grossB, t);
     rows.push({
-      date: date.toISOString().slice(0, 10),
+      date: addMonths(last.date, i),
       oil,
       gas,
       water: Math.max(gross - oil, 0),

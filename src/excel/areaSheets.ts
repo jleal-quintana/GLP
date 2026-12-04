@@ -1,9 +1,9 @@
-import { DEFAULT_DECLINE, forecastFormula, lastNonMissing, nextMonth } from '../domain/forecast';
+import { addMonths, DEFAULT_DECLINE, forecastFormula, lastNonMissing, nextMonth } from '../domain/forecast';
 import type { AreaForecastOverrideField, AreaWorkbookPlan, MonthlyAggregate, ProductionRecord } from '../models/types';
-import { appendDebug, createDebugEntry, ensureDebugSheet } from './debugSheet';
+import { appendDebug, createDebugEntry, DebugBuffer, ensureDebugSheet } from './debugSheet';
 import { writeForecastCharts } from './forecastCharts';
 import { areaSheetNames } from './names';
-import { getOrAddSheet, writeMatrix, writeTable, writeTitle } from './sheetLayout';
+import { getOrAddSheet, safeFreezeRows, writeMatrix, writeTable, writeTableChunked, writeTitle } from './sheetLayout';
 
 interface PreservedSettings {
   prono?: {
@@ -34,6 +34,7 @@ export async function writeAreaDataSheets(
   monthly: MonthlyAggregate[],
   warnings: string[],
   middleMissingPolicy: 'blank' | 'zero',
+  debug?: DebugBuffer,
 ): Promise<void> {
   const names = areaSheetNames(plan.selection.areaId);
   await Excel.run(async (context) => {
@@ -43,20 +44,20 @@ export async function writeAreaDataSheets(
     }
     await context.sync();
   });
-  await prepareAreaSheet(plan.selection.areaId, 'HDP', names.hdp);
-  await writeAreaSheetStep(plan.selection.areaId, 'HDP titulo', names.hdp, (hdp) => {
-    writeTitle(hdp, `Histórico de producción - ${plan.selection.areaId}`, plan.selection.areaName);
-  });
-  await writeAreaSheetStep(plan.selection.areaId, 'HDP parametros', names.hdp, (hdp) => {
-    writeHdpParams(hdp, plan, monthly, warnings, middleMissingPolicy);
-  });
-  await writeAreaSheetStep(plan.selection.areaId, 'HDP tabla', names.hdp, (hdp) => {
-    writeHdpTable(hdp, plan, monthly, middleMissingPolicy);
-  });
 
-  await writeAreaSheet(plan.selection.areaId, 'Detalle', names.detalle, async (detalle) => {
-    writeDetailSheet(detalle, records);
-  });
+  await writeAreaSheet(plan.selection.areaId, 'HDP', names.hdp, async (hdp, context) => {
+    writeTitle(hdp, `Histórico de producción - ${plan.selection.areaId}`, plan.selection.areaName);
+    writeHdpParams(hdp, plan, monthly, warnings, middleMissingPolicy);
+    writeHdpTable(hdp, plan, monthly, middleMissingPolicy);
+    await context.sync();
+    await safeFreezeRows(context, hdp, 9);
+  }, debug);
+
+  await writeAreaSheet(plan.selection.areaId, 'Detalle', names.detalle, async (detalle, context) => {
+    await writeDetailSheet(context, detalle, records);
+    await context.sync();
+    await safeFreezeRows(context, detalle, 4);
+  }, debug);
 }
 
 export async function writeAreaForecastSheets(
@@ -64,28 +65,35 @@ export async function writeAreaForecastSheets(
   monthly: MonthlyAggregate[],
   middleMissingPolicy: 'blank' | 'zero',
   applyOverrideFields: AreaForecastOverrideField[] = [],
+  debug?: DebugBuffer,
 ): Promise<void> {
   const names = areaSheetNames(plan.selection.areaId);
   const preserved = plan.mode === 'update' ? await readExistingSettings(names.prono, names.pozos) : undefined;
-  await Excel.run(async (context) => {
-    await ensureDebugSheet(context);
-    if (plan.mode === 'regenerate') {
+  if (plan.mode === 'regenerate') {
+    await Excel.run(async (context) => {
       await deleteIfExists(context, [names.prono, names.pozos, names.graficos]);
-    }
-    await context.sync();
-  });
-  await writeAreaSheet(plan.selection.areaId, 'Prono', names.prono, async (prono) => {
+      await context.sync();
+    });
+  }
+
+  await writeAreaSheet(plan.selection.areaId, 'Prono', names.prono, async (prono, context) => {
     writePronoSheet(prono, plan, monthly, middleMissingPolicy);
     if (preserved?.prono) restorePronoSettings(prono, preserved.prono);
     if (applyOverrideFields.length > 0) applyPlanSettings(prono, plan, applyOverrideFields);
-  });
-  await writeAreaSheet(plan.selection.areaId, 'Pozos', names.pozos, async (pozos) => {
+    await context.sync();
+    await safeFreezeRows(context, prono, 12);
+  }, debug);
+
+  await writeAreaSheet(plan.selection.areaId, 'Pozos', names.pozos, async (pozos, context) => {
     writePozosSheet(pozos, plan, monthly, middleMissingPolicy);
     if (preserved?.pozos) restorePozosSettings(pozos, preserved.pozos);
-  });
+    await context.sync();
+    await safeFreezeRows(context, pozos, 9);
+  }, debug);
+
   await writeAreaSheet(plan.selection.areaId, 'Graficos', names.graficos, async (graficos, context) => {
     await writeChartsSheet(graficos, plan, monthly.length, context);
-  });
+  }, debug);
 }
 
 async function readExistingSettings(pronoName: string, pozosName: string): Promise<PreservedSettings> {
@@ -93,27 +101,39 @@ async function readExistingSettings(pronoName: string, pozosName: string): Promi
     const output: PreservedSettings = {};
     const prono = context.workbook.worksheets.getItemOrNullObject(pronoName);
     const pozos = context.workbook.worksheets.getItemOrNullObject(pozosName);
-    prono.load('name');
-    pozos.load('name');
+    prono.load('isNullObject');
+    pozos.load('isNullObject');
     await context.sync();
 
+    let methods: Excel.Range | undefined;
+    let pronoDecline: Excel.Range | undefined;
+    let initials: Excel.Range | undefined;
+    let switches: Excel.Range | undefined;
+    let pozosDecline: Excel.Range | undefined;
+
     if (!prono.isNullObject) {
-      const methods = prono.getRange('B4:B7');
-      const decline = prono.getRange('E4:E10');
-      const initials = prono.getRange('H4:H6');
+      methods = prono.getRange('B4:B7');
+      pronoDecline = prono.getRange('E4:E10');
+      initials = prono.getRange('H4:H6');
       methods.load('values');
-      decline.load('values');
+      pronoDecline.load('values');
       initials.load('values');
-      await context.sync();
-      output.prono = { methods: methods.values, decline: decline.values, initials: initials.values };
     }
     if (!pozos.isNullObject) {
-      const switches = pozos.getRange('B4:B6');
-      const decline = pozos.getRange('E4:E6');
+      switches = pozos.getRange('B4:B6');
+      pozosDecline = pozos.getRange('E4:E6');
       switches.load('values');
-      decline.load('values');
+      pozosDecline.load('values');
+    }
+    if (methods || switches) {
       await context.sync();
-      output.pozos = { switches: switches.values, decline: decline.values };
+    }
+
+    if (methods && pronoDecline && initials) {
+      output.prono = { methods: methods.values, decline: pronoDecline.values, initials: initials.values };
+    }
+    if (switches && pozosDecline) {
+      output.pozos = { switches: switches.values, decline: pozosDecline.values };
     }
     return output;
   });
@@ -168,70 +188,46 @@ async function writeAreaSheet(
   sheetStep: string,
   sheetName: string,
   writer: (sheet: Excel.Worksheet, context: Excel.RequestContext) => Promise<void> | void,
+  debug?: DebugBuffer,
 ): Promise<void> {
-  await appendDebug(createDebugEntry(areaId, 'info', `Escribiendo hoja ${sheetStep}`));
-  try {
-    await prepareAreaSheet(areaId, sheetStep, sheetName);
-    await writeAreaSheetStep(areaId, `${sheetStep} contenido`, sheetName, writer);
-    await appendDebug(createDebugEntry(areaId, 'ok', `Hoja ${sheetStep} escrita`));
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    await appendDebug(createDebugEntry(areaId, 'error', `Fallo hoja ${sheetStep}: ${detail}`));
-    throw error;
-  }
-}
+  const log = async (status: 'info' | 'ok' | 'error', detail: string) => {
+    if (debug) debug.push(areaId, status, detail);
+    else await appendDebug(createDebugEntry(areaId, status, detail));
+  };
 
-async function prepareAreaSheet(areaId: string, sheetStep: string, sheetName: string): Promise<void> {
-  await writeAreaSheetStep(areaId, `${sheetStep} preparar`, sheetName, async (sheet, context) => {
-    const charts = sheet.charts;
-    charts.load('items');
-    await context.sync();
-    for (const chart of charts.items) chart.delete();
-    sheet.getRange().clear();
-    sheet.getRange('A1:H2').unmerge();
-  });
-}
-
-async function writeAreaSheetStep(
-  areaId: string,
-  step: string,
-  sheetName: string,
-  writer: (sheet: Excel.Worksheet, context: Excel.RequestContext) => Promise<void> | void,
-): Promise<void> {
-  await appendDebug(createDebugEntry(areaId, 'info', `Paso hoja ${step}`));
+  await log('info', `Escribiendo hoja ${sheetStep}`);
   try {
     await Excel.run(async (context) => {
       const sheet = await getOrAddSheet(context, sheetName);
+      const charts = sheet.charts;
+      charts.load('items');
+      await context.sync();
+      for (const chart of charts.items) chart.delete();
+      sheet.getRange().clear();
+      sheet.getRange('A1:H2').unmerge();
+      await context.sync();
+
       await writer(sheet, context);
       await context.sync();
     });
-    await appendDebug(createDebugEntry(areaId, 'ok', `Paso hoja ${step} ok`));
+    await log('ok', `Hoja ${sheetStep} escrita`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    await appendDebug(createDebugEntry(areaId, 'error', `Fallo paso hoja ${step}: ${detail}`));
+    await log('error', `Fallo hoja ${sheetStep}: ${detail}`);
     throw error;
   }
 }
 
 async function deleteIfExists(context: Excel.RequestContext, names: string[]): Promise<void> {
-  for (const name of names) {
+  const lookups = names.map((name) => {
     const sheet = context.workbook.worksheets.getItemOrNullObject(name);
-    sheet.load('name');
-    await context.sync();
+    sheet.load('isNullObject');
+    return sheet;
+  });
+  await context.sync();
+  for (const sheet of lookups) {
     if (!sheet.isNullObject) sheet.delete();
   }
-}
-
-function writeHdpSheet(
-  sheet: Excel.Worksheet,
-  plan: AreaWorkbookPlan,
-  monthly: MonthlyAggregate[],
-  warnings: string[],
-  middleMissingPolicy: 'blank' | 'zero',
-): void {
-  writeTitle(sheet, `Histórico de producción - ${plan.selection.areaId}`, plan.selection.areaName);
-  writeHdpParams(sheet, plan, monthly, warnings, middleMissingPolicy);
-  writeHdpTable(sheet, plan, monthly, middleMissingPolicy);
 }
 
 function writeHdpParams(
@@ -270,7 +266,6 @@ function writeHdpTable(
     m.missingKind === 'leading' ? 'Inicio' : m.missingKind === 'middle' ? 'Intermedio' : '',
   ]);
   writeTable(sheet, 'A9:J9', headers, rows, `HDP ${plan.selection.areaId}`);
-  sheet.freezePanes.freezeRows(9);
 }
 
 function writePronoSheet(
@@ -300,6 +295,10 @@ function writePronoSheet(
   sheet.getRange('B6').dataValidation.rule = { list: { inCellDropDown: true, source: 'Constante,HypMod,Declinación Hip.,Declinación Exp.,RGP' } };
   sheet.getRange('B7').dataValidation.rule = { list: { inCellDropDown: true, source: 'Sí,No' } };
 
+  const lastOil = lastNonMissing(monthly, 'oil');
+  const lastGas = lastNonMissing(monthly, 'gas');
+  const lastGross = lastNonMissing(monthly, 'gross');
+
   writeMatrix(sheet, 'D4', [
     ['Di bruta anual', override?.grossDi ?? DEFAULT_DECLINE.grossDi],
     ['b bruta', override?.grossB ?? DEFAULT_DECLINE.grossB],
@@ -307,19 +306,20 @@ function writePronoSheet(
     ['b petróleo', override?.oilB ?? DEFAULT_DECLINE.oilB],
     ['Di gas anual', override?.gasDi ?? DEFAULT_DECLINE.gasDi],
     ['b gas', override?.gasB ?? DEFAULT_DECLINE.gasB],
-    ['RGP constante', (lastNonMissing(monthly, 'gas') / Math.max(lastNonMissing(monthly, 'oil'), 1)) * 1000],
+    ['RGP constante', (lastGas / Math.max(lastOil, 1)) * 1000],
   ], `Supuestos Prono ${plan.selection.areaId}`);
 
-  const lastOil = lastNonMissing(monthly, 'oil');
-  const lastGas = lastNonMissing(monthly, 'gas');
-  const lastGross = lastNonMissing(monthly, 'gross');
   writeMatrix(sheet, 'G4', [
     ['Inicial bruta manual', lastGross],
     ['Inicial petróleo manual', lastOil],
     ['Inicial gas manual', lastGas],
   ], `Iniciales Prono ${plan.selection.areaId}`);
 
-  const headers = ['Fecha', 'Petróleo hist.', 'Petróleo prono', 'Gas hist.', 'Gas prono', 'Bruta hist.', 'Bruta prono', 'Agua hist.', 'Agua prono', 'Wcut', 'RGP', 'RAP'];
+  const headers = [
+    'Fecha', 'Petróleo hist.', 'Petróleo prono', 'Gas hist.', 'Gas prono',
+    'Bruta hist.', 'Bruta prono', 'Agua hist.', 'Agua prono', 'Wcut', 'RGP', 'RAP',
+    'Agua iny. hist.',
+  ];
   const rows: (string | number)[][] = monthly.map((m) => [
     m.date,
     maybeBlank(m, m.oil, middleMissingPolicy),
@@ -333,37 +333,35 @@ function writePronoSheet(
     m.gross ? m.water / m.gross : '',
     m.oil ? (m.gas / m.oil) * 1000 : '',
     m.oil ? m.water / m.oil : '',
+    maybeBlank(m, m.waterInjection, middleMissingPolicy),
   ]);
   const last = monthly.at(-1);
   if (last) {
-    const start = new Date(`${last.date}T00:00:00`);
     const months = plan.defaults.horizonYears * 12;
     const oilInitial = `IF($B$7="Sí",${lastOil},$H$5)`;
     const gasInitial = `IF($B$7="Sí",${lastGas},$H$6)`;
     const grossInitial = `IF($B$7="Sí",${lastGross},$H$4)`;
     for (let i = 1; i <= months; i++) {
-      const date = new Date(start);
-      date.setMonth(date.getMonth() + i);
       const tYears = i / 12;
       const rowNumber = 12 + rows.length + 1;
       rows.push([
-        date.toISOString().slice(0, 10),
+        addMonths(last.date, i),
         '',
-        forecastFormula('B5', oilInitial, 'E6', 'E7', tYears),
+        forecastFormula('$B$5', oilInitial, '$E$6', '$E$7', tYears),
         '',
-        forecastFormula('B6', gasInitial, 'E8', 'E9', tYears, 'E10', `C${rowNumber}`),
+        forecastFormula('$B$6', gasInitial, '$E$8', '$E$9', tYears, '$E$10', `C${rowNumber}`),
         '',
-        forecastFormula('B4', grossInitial, 'E4', 'E5', tYears),
+        forecastFormula('$B$4', grossInitial, '$E$4', '$E$5', tYears),
         '',
         `=MAX(G${rowNumber}-C${rowNumber},0)`,
         `=IF(G${rowNumber}>0,I${rowNumber}/G${rowNumber},"")`,
         `=IF(C${rowNumber}>0,E${rowNumber}/C${rowNumber}*1000,"")`,
         `=IF(C${rowNumber}>0,I${rowNumber}/C${rowNumber},"")`,
+        '',
       ]);
     }
   }
-  writeTable(sheet, 'A12:L12', headers, rows, `Prono ${plan.selection.areaId}`);
-  sheet.freezePanes.freezeRows(12);
+  writeTable(sheet, 'A12:M12', headers, rows, `Prono ${plan.selection.areaId}`);
 }
 
 function writePozosSheet(
@@ -395,17 +393,14 @@ function writePozosSheet(
   ]);
   const last = monthly.at(-1);
   if (last) {
-    const start = new Date(`${last.date}T00:00:00`);
     const months = plan.defaults.horizonYears * 12;
     const lastOilWells = lastNonMissing(monthly, 'oilWells');
     const lastGasWells = lastNonMissing(monthly, 'gasWells');
     const lastInjectors = lastNonMissing(monthly, 'injectorWells');
     for (let i = 1; i <= months; i++) {
-      const date = new Date(start);
-      date.setMonth(date.getMonth() + i);
       const t = Number((i / 12).toFixed(6));
       rows.push([
-        date.toISOString().slice(0, 10),
+        addMonths(last.date, i),
         `=IF($B$4="Sí",${lastOilWells}*EXP(-$E$4*${t}),${lastOilWells})`,
         `=IF($B$5="Sí",${lastGasWells}*EXP(-$E$5*${t}),${lastGasWells})`,
         `=IF($B$6="Sí",${lastInjectors}*EXP(-$E$6*${t}),${lastInjectors})`,
@@ -413,15 +408,13 @@ function writePozosSheet(
     }
   }
   writeTable(sheet, 'A9:D9', headers, rows, 'Prono Pozos');
-  sheet.freezePanes.freezeRows(9);
 }
 
-function writeDetailSheet(sheet: Excel.Worksheet, records: ProductionRecord[]): void {
+async function writeDetailSheet(context: Excel.RequestContext, sheet: Excel.Worksheet, records: ProductionRecord[]): Promise<void> {
   writeTitle(sheet, 'Detalle Capítulo IV', 'Pozo-mes descargado');
   const headers = ['Año', 'Mes', 'Área', 'Pozo', 'Id pozo', 'Petróleo', 'Gas', 'Agua', 'Agua iny.'];
   const rows = records.map((r) => [r.year, r.month, r.areaId, r.wellName, r.wellId, r.oil, r.gas, r.water, r.waterInjection]);
-  writeTable(sheet, 'A4:I4', headers, rows, 'Detalle Capitulo IV');
-  sheet.freezePanes.freezeRows(4);
+  await writeTableChunked(context, sheet, 'A4:I4', headers, rows, 'Detalle Capitulo IV');
 }
 
 async function writeChartsSheet(
@@ -434,7 +427,7 @@ async function writeChartsSheet(
   const forecastMonths = plan.defaults.horizonYears * 12;
   const totalMonths = Math.max(1, historyMonths + forecastMonths);
   writeTitle(sheet, `Gráficos técnicos - ${plan.selection.areaId}`, 'Histórico y pronóstico separados por variable');
-  await writeForecastCharts(sheet, { prono: names.prono, pozos: names.pozos, hdp: names.hdp }, totalMonths, historyMonths, context);
+  await writeForecastCharts(sheet, { prono: names.prono, pozos: names.pozos }, totalMonths, historyMonths, context);
 }
 
 function maybeBlank(month: MonthlyAggregate, value: number, middleMissingPolicy: 'blank' | 'zero'): string | number {

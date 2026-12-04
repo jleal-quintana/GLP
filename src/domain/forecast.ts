@@ -67,9 +67,16 @@ export function forecastFormula(
   return `=IF(${methodCell}="Constante",${initial},IF(${methodCell}="Declinación Exp.",${initial}*EXP(-${diCell}*${t}),IF(${methodCell}="Declinación Hip.",${initial}/POWER(1+${bCell}*${diCell}*${t},1/${bCell}),IF(${methodCell}="HypMod",${initial}/POWER(1+${bCell}*${diCell}*${t},1/${bCell}),IF(${methodCell}="RGP",${rgpCell ?? 0}*${oil}/1000,IF(${methodCell}="Rap Np",${initial}/POWER(1+${bCell}*${diCell}*${t},1/${bCell}),${initial}))))))`;
 }
 
+export function addMonths(date: string, offset: number): string {
+  const match = /^(\d{4})-(\d{2})/.exec(date);
+  if (!match) return '';
+  const totalMonths = Number(match[1]) * 12 + (Number(match[2]) - 1) + offset;
+  const year = Math.floor(totalMonths / 12);
+  const month = (totalMonths % 12) + 1;
+  return `${year}-${String(month).padStart(2, '0')}-01`;
+}
+
 export function nextMonth(date?: string): string {
   if (!date) return '';
-  const parsed = new Date(`${date}T00:00:00`);
-  parsed.setMonth(parsed.getMonth() + 1);
-  return parsed.toISOString().slice(0, 10);
+  return addMonths(date, 1);
 }

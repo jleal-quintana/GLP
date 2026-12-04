@@ -7,6 +7,7 @@ import type {
   WorkbookAreaData,
 } from '../models/types';
 import { dataSheetName } from './names';
+import { chunkRowsByByteLimit, withSuspendedCalculation } from './sheetLayout';
 
 export interface DownloadedArea {
   plan: AreaWorkbookPlan;
@@ -16,7 +17,8 @@ export interface DownloadedArea {
 
 const EXCEL_MAX_ROWS = 1_048_576;
 const EXCEL_MAX_COLUMNS = 16_384;
-const WRITE_CHUNK_ROWS = 5_000;
+const AUTOFIT_SAMPLE_THRESHOLD = 2_000;
+const AUTOFIT_SAMPLE_ROWS = 500;
 
 export async function captureSelectedCell(granularity: DataOutputTarget['granularity']): Promise<DataOutputTarget> {
   return Excel.run(async (context) => {
@@ -72,50 +74,75 @@ export async function writeDatabaseTable(
     if (!accepted) throw new Error('La escritura fue cancelada para no sobrescribir datos existentes.');
   }
 
-  await Excel.run(async (context) => {
-    const sheet = context.workbook.worksheets.getItem(target.sheetName);
-    const start = sheet.getRange(target.startAddress);
-    start.load(['rowIndex', 'columnIndex']);
-    const tables = sheet.tables;
-    tables.load('items/name');
-    await context.sync();
-
-    const tableRanges = tables.items.map((table) => {
-      const range = table.getRange();
-      range.load(['rowIndex', 'columnIndex', 'rowCount', 'columnCount']);
-      return { table, range };
-    });
-    await context.sync();
-
-    const rowIndex = start.rowIndex;
-    const columnIndex = start.columnIndex;
-    for (const item of tableRanges) {
-      if (rangesOverlap(rowIndex, columnIndex, matrix.length, matrix[0].length, item.range)) {
-        item.range.clear(Excel.ClearApplyTo.all);
-        item.table.delete();
-      }
-    }
-    const output = sheet.getRangeByIndexes(rowIndex, columnIndex, matrix.length, matrix[0].length);
-    output.clear(Excel.ClearApplyTo.all);
-    await context.sync();
-    for (let offset = 0; offset < matrix.length; offset += WRITE_CHUNK_ROWS) {
-      const values = matrix.slice(offset, offset + WRITE_CHUNK_ROWS);
-      sheet.getRangeByIndexes(rowIndex + offset, columnIndex, values.length, matrix[0].length).values = values;
+  await withSuspendedCalculation(async () => {
+    await Excel.run(async (context) => {
+      const sheet = context.workbook.worksheets.getItem(target.sheetName);
+      const start = sheet.getRange(target.startAddress);
+      start.load(['rowIndex', 'columnIndex']);
+      const sheetTables = sheet.tables;
+      sheetTables.load('items/name');
+      const workbookTables = context.workbook.tables;
+      workbookTables.load('items/name');
       await context.sync();
-    }
-    const table = sheet.tables.add(output, true);
-    table.name = target.tableName;
-    table.showBandedRows = true;
-    table.style = 'TableStyleMedium4';
-    const header = table.getHeaderRowRange();
-    header.format.fill.color = '#33492D';
-    header.format.font.color = '#FFFFFF';
-    header.format.font.bold = true;
-    output.format.autofitColumns();
-    output.format.autofitRows();
-    sheet.activate();
-    start.select();
-    await context.sync();
+
+      const tableRanges = sheetTables.items.map((table) => {
+        const range = table.getRange();
+        range.load(['rowIndex', 'columnIndex', 'rowCount', 'columnCount']);
+        return { table, range, name: table.name };
+      });
+      await context.sync();
+
+      const rowIndex = start.rowIndex;
+      const columnIndex = start.columnIndex;
+      const deletedTableNames = new Set<string>();
+      for (const item of tableRanges) {
+        if (rangesOverlap(rowIndex, columnIndex, matrix.length, matrix[0].length, item.range)) {
+          deletedTableNames.add(item.name.toLowerCase());
+          item.range.clear(Excel.ClearApplyTo.all);
+          item.table.delete();
+        }
+      }
+
+      const existingWorkbookTableNames = new Set(
+        workbookTables.items
+          .map((t) => t.name.toLowerCase())
+          .filter((name) => !deletedTableNames.has(name)),
+      );
+      const uniqueTableName = ensureUniqueTableName(target.tableName, existingWorkbookTableNames);
+
+      const output = sheet.getRangeByIndexes(rowIndex, columnIndex, matrix.length, matrix[0].length);
+      output.clear(Excel.ClearApplyTo.all);
+      await context.sync();
+
+      // Byte-bounded chunks stay well below Excel Online's 5 MB request payload limit.
+      const chunks = chunkRowsByByteLimit(matrix);
+      let offset = 0;
+      for (const values of chunks) {
+        sheet.getRangeByIndexes(rowIndex + offset, columnIndex, values.length, matrix[0].length).values = values;
+        await context.sync();
+        offset += values.length;
+      }
+
+      const table = sheet.tables.add(output, true);
+      table.name = uniqueTableName;
+      table.showBandedRows = true;
+      table.style = 'TableStyleMedium4';
+      const header = table.getHeaderRowRange();
+      header.format.fill.color = '#33492D';
+      header.format.font.color = '#FFFFFF';
+      header.format.font.bold = true;
+
+      // Avoid full-table autofitRows/autofitColumns on large datasets which freezes Excel.
+      if (matrix.length > AUTOFIT_SAMPLE_THRESHOLD) {
+        sheet.getRangeByIndexes(rowIndex, columnIndex, AUTOFIT_SAMPLE_ROWS, matrix[0].length).format.autofitColumns();
+      } else {
+        output.format.autofitColumns();
+      }
+
+      sheet.activate();
+      start.select();
+      await context.sync();
+    });
   });
 
   return {
@@ -219,6 +246,14 @@ function wellMatrix(downloads: DownloadedArea[]): (string | number)[][] {
 function createTableName(sheetName: string, address: string): string {
   const suffix = `${sheetName}_${address}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 180);
   return `CapIV_Datos_${suffix}`;
+}
+
+export function ensureUniqueTableName(desired: string, existingLowercase: Set<string>): string {
+  const base = desired.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 200) || 'CapIV_Datos';
+  if (!existingLowercase.has(base.toLowerCase())) return base;
+  let suffix = 2;
+  while (existingLowercase.has(`${base}_${suffix}`.toLowerCase())) suffix++;
+  return `${base}_${suffix}`;
 }
 
 export function rangesOverlap(

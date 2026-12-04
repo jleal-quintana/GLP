@@ -30,7 +30,7 @@ interface ForecastChartDefinition {
 interface ChartSources {
   prono: string;
   pozos: string;
-  hdp: string;
+  hdp?: string;
 }
 
 export interface ForecastChartCatalogItem {
@@ -61,9 +61,9 @@ const DEFINITIONS: ForecastChartDefinition[] = [
     yAxisTitle: 'm³/mes',
     yNumberFormat: '#,##0',
     series: [{ color: brand.olive }],
-    buildTable: (sources, _totalMonths, historyMonths) => directTable(sources.hdp, 10, historyMonths, [
+    buildTable: (sources, _totalMonths, historyMonths) => directTable(sources.prono, 13, historyMonths, [
       ['Fecha', 'A'],
-      ['Agua inyectada', 'F'],
+      ['Agua inyectada', 'M'],
     ]),
   },
   {
@@ -134,7 +134,7 @@ export async function writeForecastCharts(
   const sources: ChartSources = {
     prono: quoteSheetName(sourceSheetNames.prono),
     pozos: quoteSheetName(sourceSheetNames.pozos),
-    hdp: quoteSheetName(sourceSheetNames.hdp),
+    hdp: sourceSheetNames.hdp ? quoteSheetName(sourceSheetNames.hdp) : undefined,
   };
   // Con contexto, sincroniza tras cada bloque para que un fallo quede atribuido
   // al gráfico exacto en la hoja Debug en vez de al paso "contenido" completo.
@@ -257,13 +257,12 @@ function splitRatioTable(sheetName: string, rowCount: number, valueColumn: strin
 function cumulativeLiquidsTable(sources: ChartSources, totalMonths: number, historyMonths: number): ChartTable {
   const formulas = Array.from({ length: totalMonths }, (_, index) => {
     const pronoRow = 13 + index;
-    const hdpRow = 10 + index;
     const date = sourceCell(sources.prono, 'A', pronoRow);
     const oilHistory = sourceRange(sources.prono, 'B', 13, pronoRow);
     const oilForecast = sourceRange(sources.prono, 'C', 13, pronoRow);
     const waterHistory = sourceRange(sources.prono, 'H', 13, pronoRow);
     const waterForecast = sourceRange(sources.prono, 'I', 13, pronoRow);
-    const injection = sourceRange(sources.hdp, 'F', 10, hdpRow);
+    const injection = sourceRange(sources.prono, 'M', 13, pronoRow);
     return [
       `=${date}`,
       `=SUM(${oilHistory},${oilForecast})/1000`,

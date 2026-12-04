@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createAssetId, normalizeAssetGroups } from '../domain/assets';
 import { resolveAreaParams } from '../domain/forecast';
 import { appendDebug, createDebugEntry } from '../excel/debugSheet';
@@ -20,7 +20,23 @@ import type {
   MissingMonthsDecision,
   OverwriteWarning,
 } from '../models/types';
-import { fetchAreaCatalog, type CatalogLoadProgress } from '../services/capiv';
+import {
+  checkServiceHealth,
+  fetchAreaCatalog,
+  getLastDataSourceMeta,
+  invalidateResourceCatalog,
+  readCachedAreaCatalog,
+  type CatalogLoadProgress,
+  type ServiceHealth,
+} from '../services/capiv';
+import {
+  classifyError,
+  formatDiagnosticReport,
+  isCancelledError,
+  type CapivErrorInfo,
+} from '../services/errors';
+
+const APP_VERSION = 'v0.7.0';
 
 const DEFAULTS: ForecastDefaults = {
   startYear: 2015,
@@ -62,11 +78,20 @@ interface SavedInfo {
   areaCount: number;
   dataSavedAt?: string;
   forecastSavedAt?: string;
+  sheetName?: string;
+  startAddress?: string;
+  granularity?: DataGranularity;
+}
+
+interface ErrorAlert {
+  step: string;
+  info: CapivErrorInfo;
 }
 
 export function App() {
   const [workflow, setWorkflow] = useState<Workflow>('data');
-  const [catalog, setCatalog] = useState<AreaCatalogItem[]>([]);
+  const [catalog, setCatalog] = useState<AreaCatalogItem[]>(() => readCachedAreaCatalog()?.items ?? []);
+  const [catalogCachedAt, setCatalogCachedAt] = useState<string | null>(() => readCachedAreaCatalog()?.cachedAt ?? null);
   const [provinceFilters, setProvinceFilters] = useState<string[]>([]);
   const [companyFilters, setCompanyFilters] = useState<string[]>([]);
   const [openFilter, setOpenFilter] = useState<'province' | 'company' | null>(null);
@@ -92,20 +117,37 @@ export function App() {
   const [forecastMode, setForecastMode] = useState<'update' | 'regenerate'>('update');
   const [savedInfo, setSavedInfo] = useState<SavedInfo | null>(null);
   const [catalogBusy, setCatalogBusy] = useState(false);
+  const [catalogBackgroundRefresh, setCatalogBackgroundRefresh] = useState(false);
   const [catalogProgress, setCatalogProgress] = useState<CatalogLoadProgress | null>(null);
   const [catalogElapsed, setCatalogElapsed] = useState(0);
   const [buildBusy, setBuildBusy] = useState(false);
-  const [status, setStatus] = useState<StatusMessage>({ tone: 'neutral', text: 'Conectando con Capítulo IV…' });
+  const [downloadPhase, setDownloadPhase] = useState<'downloading' | 'writing'>('downloading');
+  const buildBusyRef = useRef(false);
+  const [status, setStatus] = useState<StatusMessage>(() => {
+    const cached = readCachedAreaCatalog();
+    return cached
+      ? { tone: 'success', text: `${cached.items.length} áreas listas (actualizando en segundo plano…)` }
+      : { tone: 'neutral', text: 'Conectando con Capítulo IV…' };
+  });
+  const [errorAlert, setErrorAlert] = useState<ErrorAlert | null>(null);
+  const [copiedDiagnostic, setCopiedDiagnostic] = useState(false);
+  const [health, setHealth] = useState<ServiceHealth | null>(null);
+  const [healthChecking, setHealthChecking] = useState(false);
+  const [healthDrawerOpen, setHealthDrawerOpen] = useState(false);
   const [progress, setProgress] = useState<BuildProgress | null>(null);
   const [missingDecision, setMissingDecision] = useState<{
     request: MissingMonthsDecision;
     resolve: (policy: 'blank' | 'zero') => void;
+    reject: (reason: unknown) => void;
   } | null>(null);
   const [overwriteDecision, setOverwriteDecision] = useState<{
     warning: OverwriteWarning;
     resolve: (accepted: boolean) => void;
   } | null>(null);
-  const busy = catalogBusy || buildBusy;
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  const blockingCatalogBusy = catalogBusy && !catalogBackgroundRefresh;
+  const busy = blockingCatalogBusy || buildBusy;
   const startYearsValid = isValidStartYear(startYearDraft);
 
   const provinces = useMemo(
@@ -158,7 +200,10 @@ export function App() {
   );
 
   useEffect(() => {
-    void refreshCatalog();
+    const hasCached = (readCachedAreaCatalog()?.items.length ?? 0) > 0;
+    void refreshCatalog(hasCached);
+    void runHealthCheck(false);
+    void detectExistingWorkbook();
   }, []);
 
   useEffect(() => {
@@ -166,12 +211,12 @@ export function App() {
   }, [defaults.startYear]);
 
   useEffect(() => {
-    if (!catalogBusy) return undefined;
+    if (!blockingCatalogBusy) return undefined;
     const startedAt = Date.now();
     setCatalogElapsed(0);
     const timer = window.setInterval(() => setCatalogElapsed(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     return () => window.clearInterval(timer);
-  }, [catalogBusy]);
+  }, [blockingCatalogBusy]);
 
   useEffect(() => {
     const availableIds = new Set(forecastSelected.map((area) => area.areaId));
@@ -184,23 +229,76 @@ export function App() {
     setParamDraft({});
   }, [selectedParamAreaIds]);
 
-  async function refreshCatalog() {
-    setCatalogBusy(true);
-    setCatalogProgress({ step: 1, message: 'Iniciando conexión con CapIV' });
-    setStatus({ tone: 'neutral', text: 'Actualizando catálogo oficial…' });
+  async function detectExistingWorkbook() {
+    if (typeof Excel === 'undefined') return;
     try {
-      await logDebugSafely('Catálogo', 'info', 'Inicio de descarga del catálogo');
-      const items = await fetchAreaCatalog((progress) => {
-        setCatalogProgress(progress);
-        setStatus({ tone: 'neutral', text: progress.message });
+      const saved = await readSavedWorkbookPlans();
+      if (!saved || saved.plans.length === 0) {
+        setSavedInfo(null);
+        return;
+      }
+      setSavedInfo({
+        areaCount: saved.plans.length,
+        dataSavedAt: saved.dataSavedAt,
+        forecastSavedAt: saved.forecastSavedAt,
+        sheetName: saved.dataOutput?.sheetName,
+        startAddress: saved.dataOutput?.startAddress,
+        granularity: saved.dataOutput?.granularity,
+      });
+    } catch {
+      // Silent startup check: never block or alarm on fresh/incompatible workbooks.
+    }
+  }
+
+  async function runHealthCheck(force: boolean) {
+    setHealthChecking(true);
+    try {
+      const result = await checkServiceHealth(force);
+      setHealth(result);
+    } finally {
+      setHealthChecking(false);
+    }
+  }
+
+  async function refreshCatalog(background = false) {
+    if (!background) invalidateResourceCatalog();
+    setCatalogBusy(true);
+    setCatalogBackgroundRefresh(background);
+    if (!background) {
+      setErrorAlert(null);
+      setCatalogProgress({ step: 1, message: 'Iniciando conexión con CapIV' });
+      setStatus({ tone: 'neutral', text: 'Actualizando catálogo oficial…' });
+    }
+    try {
+      await logDebugSafely('Catálogo', 'info', background ? 'Actualización en segundo plano del catálogo' : 'Inicio de descarga del catálogo');
+      const items = await fetchAreaCatalog((nextProgress) => {
+        if (!background) {
+          setCatalogProgress(nextProgress);
+          setStatus({ tone: 'neutral', text: nextProgress.message });
+        }
       });
       setCatalog(items);
-      setStatus({ tone: 'success', text: `${items.length} áreas disponibles` });
-      await logDebugSafely('Catálogo', 'ok', `${items.length} áreas disponibles`);
+      setCatalogCachedAt(new Date().toISOString());
+      setErrorAlert((current) => (current?.step === 'Catálogo' ? null : current));
+      const meta = getLastDataSourceMeta();
+      const sourceNote = meta.source === 'mirror' ? ' · desde espejo Quintana' : '';
+      setStatus({ tone: 'success', text: `${items.length} áreas disponibles${sourceNote}` });
+      await logDebugSafely('Catálogo', 'ok', `${items.length} áreas disponibles${sourceNote}`);
     } catch (error) {
-      await showError('Catálogo', error);
+      if (background && catalog.length > 0) {
+        const info = classifyError(error);
+        setStatus({
+          tone: 'warning',
+          text: `${catalog.length} áreas en caché local (${info.badge}: no se pudo refrescar ahora)`,
+        });
+        await logDebugSafely('Catálogo', 'warning', `Refresh falló (${info.badge}): ${info.technical}`);
+      } else {
+        await showError('Catálogo', error);
+      }
+      void runHealthCheck(true);
     } finally {
       setCatalogBusy(false);
+      setCatalogBackgroundRefresh(false);
       setCatalogProgress(null);
     }
   }
@@ -385,11 +483,23 @@ export function App() {
   }
 
   function requestMissingMonths(request: MissingMonthsDecision): Promise<'blank' | 'zero'> {
-    return new Promise((resolve) => setMissingDecision({ request, resolve }));
+    return new Promise((resolve, reject) => setMissingDecision({ request, resolve, reject }));
   }
 
   function requestOverwrite(warning: OverwriteWarning): Promise<boolean> {
     return new Promise((resolve) => setOverwriteDecision({ warning, resolve }));
+  }
+
+  function cancelActiveDownload() {
+    downloadAbortRef.current?.abort();
+    if (missingDecision) {
+      missingDecision.reject(Object.assign(new Error('Operación cancelada'), { name: 'AbortError' }));
+      setMissingDecision(null);
+    }
+    if (overwriteDecision) {
+      overwriteDecision.resolve(false);
+      setOverwriteDecision(null);
+    }
   }
 
   async function chooseDestination() {
@@ -398,6 +508,7 @@ export function App() {
       const target = await captureSelectedCell(granularity);
       setDataOutput(target);
       setDestinationMode('selected-cell');
+      setErrorAlert(null);
       setStatus({ tone: 'success', text: `Destino elegido: ${target.sheetName}!${target.startAddress}` });
     } catch (error) {
       await showError('Celda de destino', error);
@@ -410,6 +521,7 @@ export function App() {
   }
 
   async function runDataDownload() {
+    if (buildBusyRef.current) return;
     if (!startYearsValid) {
       setStatus({ tone: 'warning', text: `Ingresá un año de 4 dígitos entre ${START_YEAR_MIN} y ${START_YEAR_MAX}.` });
       return;
@@ -423,15 +535,28 @@ export function App() {
       return;
     }
     if (!ensureExcel()) return;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    buildBusyRef.current = true;
+    setErrorAlert(null);
+    setDownloadPhase('downloading');
     setBuildBusy(true);
     setProgress({ completed: 0, total: 1, percent: 0, message: 'Preparando descarga' });
     setStatus({ tone: 'neutral', text: 'Preparando descarga…' });
     try {
-      const output = destinationMode === 'new-sheet'
-        ? await createNewDataSheetTarget(granularity, dataSelected)
+      const outputOrFactory = destinationMode === 'new-sheet'
+        ? () => createNewDataSheetTarget(granularity, dataSelected)
         : dataOutput!;
       const plans = dataPlans(dataSelected, 'update');
-      await downloadWorkbookData(plans, output, reportProgress, requestMissingMonths, requestOverwrite);
+      const output = await downloadWorkbookData(
+        plans,
+        outputOrFactory,
+        reportProgress,
+        requestMissingMonths,
+        requestOverwrite,
+        controller.signal,
+        setDownloadPhase,
+      );
       setDataOutput(output);
       setForecastSelected(dataSelected);
       setParams((current) => {
@@ -440,23 +565,41 @@ export function App() {
         return next;
       });
       setAssetGroups((current) => normalizeAssetGroups(current, dataSelected.map((area) => area.areaId)));
-      setSavedInfo({ areaCount: plans.length, dataSavedAt: new Date().toISOString() });
-      setStatus({ tone: 'success', text: `Tabla ${granularity === 'area' ? 'mensual por área' : 'pozo-mes'} generada en ${output.sheetName}!${output.startAddress}. Las áreas quedaron listas en la pestaña Pronósticos.` });
+      setSavedInfo({
+        areaCount: plans.length,
+        dataSavedAt: new Date().toISOString(),
+        sheetName: output.sheetName,
+        startAddress: output.startAddress,
+        granularity: output.granularity,
+      });
+      setStatus({
+        tone: 'success',
+        text: `Tabla ${granularity === 'area' ? 'mensual por área' : 'pozo-mes'} generada en ${output.sheetName}!${output.startAddress}. Las áreas quedaron listas en la pestaña Pronósticos.`,
+      });
     } catch (error) {
       await showError('Descarga', error);
     } finally {
+      downloadAbortRef.current = null;
+      buildBusyRef.current = false;
       setBuildBusy(false);
     }
   }
 
   async function runSavedWorkbookUpdate() {
+    if (buildBusyRef.current) return;
     if (!ensureExcel()) return;
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    buildBusyRef.current = true;
+    setErrorAlert(null);
+    setDownloadPhase('downloading');
     setBuildBusy(true);
     setStatus({ tone: 'neutral', text: 'Buscando áreas descargadas anteriormente…' });
     setProgress({ completed: 0, total: 1, percent: 0, message: 'Leyendo estado del libro' });
     try {
       const saved = await readSavedWorkbookPlans();
       if (!saved || saved.plans.length === 0 || !saved.dataOutput) {
+        setSavedInfo(null);
         setStatus({ tone: 'warning', text: 'Este libro todavía no tiene una tabla descargada por CapIV.' });
         setProgress(null);
         return;
@@ -468,21 +611,40 @@ export function App() {
       setForecastSelected(plans.map((plan) => plan.selection));
       setParams(Object.fromEntries(plans.map((plan) => [plan.selection.areaId, resolveAreaParams(plan.defaults, plan.override)])));
       setAssetGroups(normalizeAssetGroups(saved.assetGroups, plans.map((plan) => plan.selection.areaId)));
-      await appendDebug(createDebugEntry('Actualización de datos', 'info', `Áreas detectadas: ${plans.map((plan) => plan.selection.areaId).join(', ')}`));
-      await downloadWorkbookData(plans, saved.dataOutput, reportProgress, requestMissingMonths, requestOverwrite);
-      setSavedInfo({ areaCount: plans.length, dataSavedAt: new Date().toISOString() });
+      await downloadWorkbookData(
+        plans,
+        saved.dataOutput,
+        reportProgress,
+        requestMissingMonths,
+        requestOverwrite,
+        controller.signal,
+        setDownloadPhase,
+      );
+      setSavedInfo({
+        areaCount: plans.length,
+        dataSavedAt: new Date().toISOString(),
+        forecastSavedAt: saved.forecastSavedAt,
+        sheetName: saved.dataOutput.sheetName,
+        startAddress: saved.dataOutput.startAddress,
+        granularity: saved.dataOutput.granularity,
+      });
       setStatus({ tone: 'success', text: `Tabla actualizada en ${saved.dataOutput.sheetName}!${saved.dataOutput.startAddress}. Los pronósticos no se modificaron.` });
     } catch (error) {
       await showError('Actualización de datos', error);
     } finally {
+      downloadAbortRef.current = null;
+      buildBusyRef.current = false;
       setBuildBusy(false);
     }
   }
 
   async function loadWorkbookData(switchFlow = false) {
+    if (buildBusyRef.current) return;
     if (switchFlow) setWorkflow('forecast');
     if (!ensureExcel('Abrí CapIV desde Microsoft Excel para leer los datos guardados.')) return;
+    buildBusyRef.current = true;
     setBuildBusy(true);
+    setErrorAlert(null);
     setStatus({ tone: 'neutral', text: 'Leyendo datos guardados en el libro…' });
     try {
       const saved = await readSavedWorkbookPlans();
@@ -506,21 +668,28 @@ export function App() {
         areaCount: availablePlans.length,
         dataSavedAt: saved.dataSavedAt,
         forecastSavedAt: saved.forecastSavedAt,
+        sheetName: saved.dataOutput?.sheetName,
+        startAddress: saved.dataOutput?.startAddress,
+        granularity: saved.dataOutput?.granularity,
       });
       setStatus({ tone: 'success', text: `${availablePlans.length} ${availablePlans.length === 1 ? 'área disponible' : 'áreas disponibles'} para pronosticar.` });
     } catch (error) {
       await showError('Datos del libro', error);
     } finally {
+      buildBusyRef.current = false;
       setBuildBusy(false);
     }
   }
 
   async function runForecast() {
+    if (buildBusyRef.current) return;
     if (includedAreas.length === 0) {
       setStatus({ tone: 'warning', text: 'Cargá datos del libro e incluí al menos una concesión antes de pronosticar.' });
       return;
     }
     if (!ensureExcel()) return;
+    buildBusyRef.current = true;
+    setErrorAlert(null);
     setBuildBusy(true);
     setProgress({ completed: 0, total: 1, percent: 0, message: 'Preparando pronósticos' });
     setStatus({ tone: 'neutral', text: 'Preparando pronósticos…' });
@@ -528,11 +697,12 @@ export function App() {
       const plans = forecastPlans();
       await buildForecastWorkbook(plans, reportProgress, { assetGroups, applyOverrideFields: dirtyOverrideFields });
       setDirtyOverrideFields({});
-      setSavedInfo((current) => ({ areaCount: plans.length, dataSavedAt: current?.dataSavedAt, forecastSavedAt: new Date().toISOString() }));
+      setSavedInfo((current) => ({ ...current, areaCount: plans.length, forecastSavedAt: new Date().toISOString() }));
       setStatus({ tone: 'success', text: `${plans.length} ${plans.length === 1 ? 'pronóstico generado' : 'pronósticos generados'}${assetGroups.length ? ` y ${assetGroups.length} ${assetGroups.length === 1 ? 'activo resumido' : 'activos resumidos'}` : ''}.` });
     } catch (error) {
       await showError('Pronósticos', error);
     } finally {
+      buildBusyRef.current = false;
       setBuildBusy(false);
     }
   }
@@ -544,9 +714,33 @@ export function App() {
   }
 
   async function showError(step: string, error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error);
-    setStatus({ tone: 'error', text: detail });
-    await logDebugSafely(step, 'error', detail);
+    if (isCancelledError(error)) {
+      setErrorAlert(null);
+      setProgress(null);
+      setStatus({ tone: 'warning', text: 'Descarga cancelada.' });
+      await logDebugSafely(step, 'warning', 'Operación cancelada por el usuario');
+      return;
+    }
+    const info = classifyError(error);
+    setErrorAlert({ step, info });
+    setCopiedDiagnostic(false);
+    setStatus({ tone: 'error', text: `${info.badge}: ${info.title}` });
+    await logDebugSafely(step, 'error', `[${info.origin}] ${info.title} · ${info.technical}`);
+    if (info.origin === 'capiv_official' || info.origin === 'capiv_proxy' || info.origin === 'network') {
+      void runHealthCheck(true);
+    }
+  }
+
+  async function copyDiagnostic() {
+    if (!errorAlert) return;
+    const report = formatDiagnosticReport(errorAlert.step, errorAlert.info, APP_VERSION);
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopiedDiagnostic(true);
+      window.setTimeout(() => setCopiedDiagnostic(false), 2500);
+    } catch {
+      setStatus({ tone: 'warning', text: 'No se pudo copiar al portapapeles; revisá la hoja CapIV_Debug.' });
+    }
   }
 
   function renderMethodRow(
@@ -662,23 +856,97 @@ export function App() {
 
   const initialUniform = paramDraft.takeInitialFromHistory ?? selectionValue('takeInitialFromHistory');
   const draftCount = Object.keys(paramDraft).length;
+  const pill = healthPillState(health, healthChecking, catalog.length > 0);
+  const dataActionDisabledReason = getDataActionDisabledReason({
+    busy,
+    selectedCount: dataSelected.length,
+    destinationMode,
+    hasDataOutput: Boolean(dataOutput),
+    startYearsValid,
+  });
 
   return (
     <main className="app-shell">
       <header className="topbar">
         <img src="assets/branding/logo_isotipo.png" alt="Quintana Energy" />
         <div className="brand-copy">
-          <div className="product-line"><h1>CapIV</h1><span>v0.6.0</span></div>
+          <div className="product-line"><h1>CapIV</h1><span>{APP_VERSION}</span></div>
           <p>Capítulo IV · Datos y pronósticos</p>
         </div>
-        <span className={catalog.length ? 'connection-dot online' : 'connection-dot'} title={catalog.length ? 'Catálogo conectado' : 'Conectando'} />
+        <button
+          type="button"
+          className={`health-pill ${pill.tone}`}
+          onClick={() => setHealthDrawerOpen((open) => !open)}
+          aria-expanded={healthDrawerOpen}
+          title={health?.summary ?? 'Ver estado del servicio de Capítulo IV y CapIV'}
+        >
+          <span className="health-dot" aria-hidden="true" />
+          <span>{pill.label}</span>
+        </button>
       </header>
 
+      {healthDrawerOpen && (
+        <section className="health-drawer" aria-label="Estado de servicios">
+          <div className="health-drawer-rows">
+            <div className="health-row">
+              <span>Portal Capítulo IV (datos.gob.ar)</span>
+              <strong className={health?.officialStatus === 'ok' ? 'ok' : health?.officialStatus === 'down' ? 'down' : 'unknown'}>
+                {health?.officialStatus === 'ok'
+                  ? `Operativo${health.officialLatencyMs ? ` (${health.officialLatencyMs} ms)` : ''}`
+                  : health?.officialStatus === 'down'
+                    ? 'Caído / sin respuesta'
+                    : 'Sin verificar'}
+              </strong>
+            </div>
+            <div className="health-row">
+              <span>Espejo Quintana (Proxy CapIV)</span>
+              <strong className={health?.overall === 'proxy_down' ? 'down' : health?.mirrorStatus === 'ok' ? 'ok' : health?.mirrorStatus === 'degraded' ? 'down' : 'unknown'}>
+                {health?.overall === 'proxy_down'
+                  ? 'Sin respuesta'
+                  : health?.mode === 'direct'
+                    ? 'Modo local (directo)'
+                    : health?.mirrorStatus === 'ok'
+                      ? `Operativo${health.mirrorUpdatedAt ? ` · ${formatShortTimestamp(health.mirrorUpdatedAt)}` : ''}`
+                      : health?.mirrorStatus === 'degraded'
+                        ? `Con errores parciales${health.mirrorUpdatedAt ? ` · ${formatShortTimestamp(health.mirrorUpdatedAt)}` : ''}`
+                        : health?.mirrorStatus === 'unknown'
+                          ? 'Sin verificar'
+                          : 'Sin espejo'}
+              </strong>
+            </div>
+          </div>
+          {health?.summary && <p className="health-summary">{health.summary}</p>}
+          <div className="health-drawer-actions">
+            <button type="button" onClick={() => void runHealthCheck(true)} disabled={healthChecking}>
+              {healthChecking ? 'Verificando…' : 'Probar conexión'}
+            </button>
+            <button type="button" className="ghost" onClick={() => setHealthDrawerOpen(false)}>Cerrar</button>
+          </div>
+        </section>
+      )}
+
+      {health && (health.overall === 'mirror_only' || health.overall === 'capiv_down' || health.overall === 'proxy_down' || health.overall === 'offline') && (
+        <div className={`service-banner ${health.overall}`} role="status">
+          <strong>
+            {health.overall === 'mirror_only' && 'Capítulo IV (datos.gob.ar) está caído · usando espejo Quintana'}
+            {health.overall === 'capiv_down' && 'Capítulo IV (datos.gob.ar) está caído'}
+            {health.overall === 'proxy_down' && 'Servicio de CapIV (Quintana) sin respuesta'}
+            {health.overall === 'offline' && 'Sin conexión a internet'}
+          </strong>
+          <span>
+            {health.overall === 'mirror_only' && `Podés descargar y actualizar con normalidad desde nuestro espejo${health.mirrorUpdatedAt ? ` (act. ${formatShortTimestamp(health.mirrorUpdatedAt)})` : ''}.`}
+            {health.overall === 'capiv_down' && 'El portal oficial de Energía no responde. No es una falla de Excel ni de CapIV.'}
+            {health.overall === 'proxy_down' && 'Falla del servidor intermedio de CapIV. Reintentá o avisá a Transformación Digital.'}
+            {health.overall === 'offline' && 'Revisá tu conexión a internet o VPN corporativa.'}
+          </span>
+        </div>
+      )}
+
       <nav className="workflow-switch" aria-label="Flujo de trabajo">
-        <button type="button" className={workflow === 'data' ? 'active' : ''} onClick={() => setWorkflow('data')} aria-pressed={workflow === 'data'}>
+        <button type="button" className={workflow === 'data' ? 'active' : ''} onClick={() => setWorkflow('data')} disabled={buildBusy} aria-pressed={workflow === 'data'}>
           <span>1</span><strong>Datos</strong><small>Descargar y actualizar</small>
         </button>
-        <button type="button" className={workflow === 'forecast' ? 'active' : ''} onClick={() => void loadWorkbookData(true)} aria-pressed={workflow === 'forecast'}>
+        <button type="button" className={workflow === 'forecast' ? 'active' : ''} onClick={() => void loadWorkbookData(true)} disabled={buildBusy} aria-pressed={workflow === 'forecast'}>
           <span>2</span><strong>Pronósticos</strong><small>Opcional · Modelar</small>
         </button>
       </nav>
@@ -686,22 +954,33 @@ export function App() {
       <div className="content">
         {workflow === 'data' ? (
           <>
-            <section className="quick-update-card">
-              <div>
-                <span className="quick-update-kicker">Libro existente</span>
-                <h2>Traé los meses nuevos</h2>
-                <p>Detecta la tabla anterior y trae el último mes publicado, sin duplicados.</p>
-              </div>
-              <button type="button" onClick={runSavedWorkbookUpdate} disabled={busy}>Actualizar datos</button>
-            </section>
+            {savedInfo?.sheetName && (
+              <section className="quick-update-card">
+                <div>
+                  <span className="quick-update-kicker">Tabla detectada en este libro</span>
+                  <h2>Traé los meses nuevos</h2>
+                  <p>
+                    {savedInfo.areaCount} {savedInfo.areaCount === 1 ? 'área' : 'áreas'} · Hoja <strong>{savedInfo.sheetName}</strong>
+                    {savedInfo.dataSavedAt ? ` · Act. ${formatShortTimestamp(savedInfo.dataSavedAt)}` : ''}
+                  </p>
+                </div>
+                <button type="button" onClick={runSavedWorkbookUpdate} disabled={busy}>Actualizar datos</button>
+              </section>
+            )}
 
             <section className="panel">
               <SectionHeading step="1" title="Elegí las áreas" description="Fuente oficial de Capítulo IV" />
-              <button className="catalog-button" type="button" onClick={refreshCatalog} disabled={busy}>
-                <span>{catalogBusy ? 'Actualizando…' : 'Actualizar catálogo'}</span>
-                <small>{catalogBusy ? `${catalogElapsed} s` : catalog.length ? `${catalog.length} áreas` : 'Sin datos locales'}</small>
+              <button className="catalog-button" type="button" onClick={() => void refreshCatalog(false)} disabled={busy}>
+                <span>{catalogBusy ? 'Actualizando catálogo…' : 'Actualizar catálogo'}</span>
+                <small>
+                  {blockingCatalogBusy
+                    ? `${catalogElapsed} s`
+                    : catalog.length
+                      ? `${catalog.length} áreas${catalogCachedAt ? ` · ${formatShortTimestamp(catalogCachedAt)}` : ''}`
+                      : 'Sin datos locales'}
+                </small>
               </button>
-              {catalogBusy && (
+              {blockingCatalogBusy && (
                 <div className="catalog-progress" role="status" aria-live="polite">
                   <div className="catalog-progress-copy">
                     <span className="catalog-pulse" aria-hidden="true" />
@@ -724,7 +1003,7 @@ export function App() {
                 </div>
               </div>
               <div className="area-list" aria-label="Áreas disponibles">
-                {!catalogBusy && visibleAreas.length === 0 && <div className="empty-state">{catalog.length ? 'No hay áreas que coincidan con el filtro.' : 'El catálogo aparecerá acá cuando termine la conexión.'}</div>}
+                {!blockingCatalogBusy && visibleAreas.length === 0 && <div className="empty-state">{catalog.length ? 'No hay áreas que coincidan con el filtro.' : 'El catálogo aparecerá acá cuando termine la conexión.'}</div>}
                 {visibleAreas.map((area) => {
                   const checked = dataSelected.some((item) => item.areaId === area.areaId);
                   return (
@@ -952,22 +1231,70 @@ export function App() {
       </div>
 
       <footer className="actionbar">
+        {errorAlert && (
+          <div className={`error-card origin-${errorAlert.info.origin}`} role="alert">
+            <div className="error-card-head">
+              <span className="error-badge">{errorAlert.info.badge}</span>
+              <button type="button" className="error-close" onClick={() => setErrorAlert(null)} aria-label="Cerrar error">×</button>
+            </div>
+            <strong>{errorAlert.info.title}</strong>
+            <p>{errorAlert.info.detail}</p>
+            <div className="error-card-actions">
+              <button type="button" onClick={() => void copyDiagnostic()}>
+                {copiedDiagnostic ? 'Diagnóstico copiado ✓' : 'Copiar diagnóstico'}
+              </button>
+              {errorAlert.step === 'Catálogo' && (
+                <button type="button" onClick={() => void refreshCatalog(false)} disabled={busy}>Reintentar</button>
+              )}
+            </div>
+          </div>
+        )}
         {progress && buildBusy && (
           <div className="progress-box" aria-live="polite">
-            <div className="progress-meta"><strong>{progress.percent}%</strong><span>{progress.completed}/{progress.total}</span></div>
+            <div className="progress-meta">
+              <strong>{progress.percent}%</strong>
+              <span>{progress.completed}/{progress.total}</span>
+              {workflow === 'data' && downloadPhase === 'downloading' && downloadAbortRef.current && (
+                <button type="button" className="cancel-inline" onClick={cancelActiveDownload}>Cancelar</button>
+              )}
+            </div>
             <div className="progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress.percent}><div className="progress-fill" style={{ width: `${progress.percent}%` }} /></div>
           </div>
         )}
-        <p className={`status-message ${status.tone}`} role={status.tone === 'error' ? 'alert' : 'status'}><span />{status.text}</p>
+        <p className={`status-message ${status.tone}`} role={errorAlert ? 'status' : status.tone === 'error' ? 'alert' : 'status'}><span />{status.text}</p>
+        {workflow === 'data' && dataActionDisabledReason && (
+          <p id="data-action-hint" className="action-hint">{dataActionDisabledReason}</p>
+        )}
         {workflow === 'data' ? (
-          <button type="button" className="primary" disabled={busy || dataSelected.length === 0 || (destinationMode === 'selected-cell' && !dataOutput) || !startYearsValid} onClick={runDataDownload}>{buildBusy ? 'Descargando…' : `Crear tabla ${dataSelected.length ? `(${dataSelected.length} áreas)` : ''}`}</button>
+          <button
+            type="button"
+            className="primary"
+            aria-describedby={dataActionDisabledReason ? 'data-action-hint' : undefined}
+            disabled={busy || dataSelected.length === 0 || (destinationMode === 'selected-cell' && !dataOutput) || !startYearsValid}
+            onClick={runDataDownload}
+          >
+            {buildBusy ? (downloadPhase === 'writing' ? 'Escribiendo en Excel…' : 'Descargando…') : `Crear tabla ${dataSelected.length ? `(${dataSelected.length} ${dataSelected.length === 1 ? 'área' : 'áreas'})` : ''}`}
+          </button>
         ) : (
-          <button type="button" className="primary forecast-action" disabled={busy || includedAreas.length === 0} onClick={runForecast}>{buildBusy ? 'Generando…' : `Generar pronósticos ${includedAreas.length ? `(${includedAreas.length})` : ''}`}</button>
+          <button type="button" className="primary forecast-action" disabled={busy || includedAreas.length === 0} onClick={runForecast}>
+            {buildBusy ? 'Generando…' : `Generar pronósticos ${includedAreas.length ? `(${includedAreas.length})` : ''}`}
+          </button>
         )}
       </footer>
 
       {missingDecision && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="missing-title">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="missing-title"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              missingDecision.reject(Object.assign(new Error('Operación cancelada'), { name: 'AbortError' }));
+              setMissingDecision(null);
+            }
+          }}
+        >
           <div className="decision-modal">
             <span className="modal-kicker">Revisión de datos</span>
             <h2 id="missing-title">Hay meses intermedios sin información</h2>
@@ -975,15 +1302,36 @@ export function App() {
             <p>Elegí cómo representar estos meses en el histórico:</p>
             <p className="missing-list">{missingDecision.request.months.join(', ')}</p>
             <div className="modal-actions">
-              <button type="button" onClick={() => { missingDecision.resolve('blank'); setMissingDecision(null); }}>Dejar vacíos</button>
+              <button type="button" autoFocus onClick={() => { missingDecision.resolve('blank'); setMissingDecision(null); }}>Dejar vacíos</button>
               <button type="button" className="primary" onClick={() => { missingDecision.resolve('zero'); setMissingDecision(null); }}>Completar con 0</button>
             </div>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                missingDecision.reject(Object.assign(new Error('Operación cancelada'), { name: 'AbortError' }));
+                setMissingDecision(null);
+              }}
+            >
+              Cancelar descarga
+            </button>
           </div>
         </div>
       )}
 
       {overwriteDecision && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="overwrite-title">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="overwrite-title"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              overwriteDecision.resolve(false);
+              setOverwriteDecision(null);
+            }
+          }}
+        >
           <div className="decision-modal">
             <span className="modal-kicker">Confirmación necesaria</span>
             <h2 id="overwrite-title">La tabla va a sobrescribir datos</h2>
@@ -991,7 +1339,7 @@ export function App() {
             <p>Hay {overwriteDecision.warning.occupiedCells} celdas con contenido{overwriteDecision.warning.overlappingTables.length ? ` y ${overwriteDecision.warning.overlappingTables.length} tabla(s) existente(s)` : ''}.</p>
             <p>Continuar borrará ese contenido para crear la nueva base.</p>
             <div className="modal-actions">
-              <button type="button" onClick={() => { overwriteDecision.resolve(false); setOverwriteDecision(null); }}>Cancelar</button>
+              <button type="button" autoFocus onClick={() => { overwriteDecision.resolve(false); setOverwriteDecision(null); }}>Cancelar</button>
               <button type="button" className="primary danger-action" onClick={() => { overwriteDecision.resolve(true); setOverwriteDecision(null); }}>Sobrescribir</button>
             </div>
           </div>
@@ -999,6 +1347,41 @@ export function App() {
       )}
     </main>
   );
+}
+
+function healthPillState(
+  health: ServiceHealth | null,
+  checking: boolean,
+  hasCatalog: boolean,
+): { tone: 'ok' | 'warn' | 'down' | 'checking'; label: string } {
+  if (checking && !health) return { tone: 'checking', label: 'Verificando' };
+  if (!health) return hasCatalog ? { tone: 'ok', label: 'Listo' } : { tone: 'checking', label: 'Conectando' };
+  if (health.overall === 'ok') return { tone: 'ok', label: 'Operativo' };
+  if (health.overall === 'mirror_only') return { tone: 'warn', label: 'Espejo activo' };
+  if (health.overall === 'capiv_down') return { tone: 'down', label: 'CapIV caído' };
+  if (health.overall === 'proxy_down') return { tone: 'down', label: 'Servicio caído' };
+  return { tone: 'down', label: 'Sin red' };
+}
+
+function getDataActionDisabledReason(params: {
+  busy: boolean;
+  selectedCount: number;
+  destinationMode: DestinationMode;
+  hasDataOutput: boolean;
+  startYearsValid: boolean;
+}): string | null {
+  if (params.busy || params.selectedCount === 0) return null;
+  if (!params.startYearsValid) return `Ingresá un año de inicio válido (${START_YEAR_MIN}–${START_YEAR_MAX}) para habilitar la descarga.`;
+  if (params.destinationMode === 'selected-cell' && !params.hasDataOutput) {
+    return 'Elegí una celda en el paso 2 («Usar celda seleccionada») o cambiá a «Nueva hoja».';
+  }
+  return null;
+}
+
+function formatShortTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
 function SectionHeading({ step, title, description }: { step: string; title: string; description: string }) {

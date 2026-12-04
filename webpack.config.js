@@ -1,6 +1,7 @@
 const path = require("path");
 const http = require("http");
 const https = require("https");
+const { pipeline } = require("stream");
 const HtmlWebpackPlugin = require("html-webpack-plugin");
 const CopyWebpackPlugin = require("copy-webpack-plugin");
 const webpack = require("webpack");
@@ -15,44 +16,98 @@ function proxyCapivRequest(req, res) {
     return;
   }
 
-  let target;
-  try {
-    target = new URL(targetRaw);
-  } catch {
-    res.writeHead(400);
-    res.end("Invalid url");
-    return;
-  }
-
-  if (!["datos.gob.ar", "datos.energia.gob.ar"].includes(target.hostname)) {
-    res.writeHead(403);
-    res.end("Host not allowed");
-    return;
-  }
-
-  const client = target.protocol === "https:" ? https : http;
-  const upstream = client.get(
-    target,
-    {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-      }
-    },
-    (upstreamRes) => {
-      const headers = {
-        ...upstreamRes.headers,
-        "access-control-allow-origin": "*"
-      };
-      res.writeHead(upstreamRes.statusCode || 502, headers);
-      upstreamRes.pipe(res);
-    }
-  );
-
-  upstream.on("error", (error) => {
-    res.writeHead(502);
-    res.end(error.message);
+  const allowedHosts = new Set(["datos.gob.ar", "datos.energia.gob.ar"]);
+  let activeUpstream;
+  req.on("close", () => {
+    if (activeUpstream && !activeUpstream.destroyed) activeUpstream.destroy();
   });
+
+  const fail = (status, message, source = "capiv-official") => {
+    if (res.writableEnded) return;
+    if (!res.headersSent) {
+      res.writeHead(status, {
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "x-capiv-error-source",
+        "x-capiv-error-source": source
+      });
+      res.end(message);
+    } else {
+      res.destroy();
+    }
+  };
+
+  const fetchWithRedirects = (urlString, remaining) => {
+    let target;
+    try {
+      target = new URL(urlString);
+    } catch {
+      fail(400, "Invalid url", "capiv-validation");
+      return;
+    }
+
+    if (
+      !["http:", "https:"].includes(target.protocol) ||
+      !allowedHosts.has(target.hostname) ||
+      (target.port && target.port !== "80" && target.port !== "443")
+    ) {
+      fail(403, "Host not allowed", "capiv-validation");
+      return;
+    }
+    target.username = "";
+    target.password = "";
+
+    const client = target.protocol === "https:" ? https : http;
+    const upstream = client.get(
+      target,
+      {
+        timeout: 60000,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        }
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode || 502;
+        if ([301, 302, 303, 307, 308].includes(status) && upstreamRes.headers.location) {
+          upstreamRes.resume();
+          if (remaining <= 0) {
+            fail(502, "Demasiadas redirecciones desde Capítulo IV");
+            return;
+          }
+          let nextUrl;
+          try {
+            nextUrl = new URL(upstreamRes.headers.location, target).toString();
+          } catch {
+            fail(502, "Redirección inválida desde Capítulo IV");
+            return;
+          }
+          fetchWithRedirects(nextUrl, remaining - 1);
+          return;
+        }
+        const headers = {
+          ...upstreamRes.headers,
+          "access-control-allow-origin": "*",
+          "access-control-expose-headers": "x-capiv-error-source, x-capiv-data-source, x-capiv-mirror-updated",
+          "x-capiv-data-source": "official"
+        };
+        res.writeHead(status, headers);
+        pipeline(upstreamRes, res, (err) => {
+          if (err && !res.destroyed) res.destroy();
+        });
+      }
+    );
+    activeUpstream = upstream;
+
+    upstream.on("timeout", () => {
+      upstream.destroy(new Error("Tiempo de espera agotado al consultar Capítulo IV"));
+    });
+
+    upstream.on("error", (error) => {
+      fail(502, error.message);
+    });
+  };
+
+  fetchWithRedirects(targetRaw, 5);
 }
 
 module.exports = async (_env, argv) => {

@@ -86,7 +86,7 @@ def discover_resources():
         match = re.search(r'\b(20\d{2}|19\d{2})\b', name)
         if match:
             by_year.setdefault(int(match.group(1)), []).append(resource)
-    return wells, {year: newest(candidates) for year, candidates in by_year.items()}
+    return dataset, wells, {year: newest(candidates) for year, candidates in by_year.items()}
 
 
 def download(url, attempts=3):
@@ -209,19 +209,25 @@ def mirror_year(container, year, resource):
             raise RuntimeError(f'{year}: el CSV no tiene filas; no se publica')
 
         container.put(f'{year}.csv', path, 'text/csv; charset=utf-8')
+        generation = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 
         def upload(item):
             area_id, buffer = item
             # Match encodeURIComponent() in proxy.js so both write the same blob names.
             blob_area = urllib.parse.quote(area_id, safe="!'()*")
-            container.put(f'filtered/{year}/{blob_area}.ndjson',
+            container.put(f'filtered/{year}/{generation}/{blob_area}.ndjson',
                           buffer.getvalue().encode('utf-8'), 'application/x-ndjson; charset=utf-8')
 
         with ThreadPoolExecutor(UPLOAD_WORKERS) as pool:
             list(pool.map(upload, by_area.items()))
-        marker = {'scannedRows': scanned, 'generatedAt': dt.datetime.now(dt.timezone.utc).isoformat()}
+        marker = {
+            'generation': generation,
+            'scannedRows': scanned,
+            'areasCount': len(by_area),
+            'generatedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
         container.put(f'filtered/{year}/_complete.json', json.dumps(marker).encode('utf-8'), 'application/json')
-        log(f'{year} publicado: {scanned} filas, {len(by_area)} áreas')
+        log(f'{year} publicado ({generation}): {scanned} filas, {len(by_area)} áreas')
     finally:
         os.unlink(path)
 
@@ -249,11 +255,21 @@ def main():
     current = dt.datetime.now(dt.timezone.utc).year
     years = parse_years(args.years) if args.years else [current - 1, current]
 
-    wells, by_year = discover_resources()
+    dataset, wells, by_year = discover_resources()
     failures = 0
+    mirrored_years = []
+    catalog_updated_at = None
+    try:
+        container.put('resources.json', json.dumps(dataset, ensure_ascii=False).encode('utf-8'),
+                      'application/json; charset=utf-8')
+        log(f'Índice de recursos publicado ({len(by_year)} años disponibles)')
+    except Exception as error:
+        failures += 1
+        log(f'ERROR índice de recursos: {error}')
     if not args.skip_catalog:
         try:
             mirror_catalog(container, wells)
+            catalog_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
         except Exception as error:
             failures += 1
             log(f'ERROR catálogo: {error}')
@@ -264,9 +280,25 @@ def main():
             continue
         try:
             mirror_year(container, year, resource)
+            mirrored_years.append(year)
         except Exception as error:
             failures += 1
             log(f'ERROR {year}: {error}')
+    try:
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        status_payload = {
+            'generatedAt': now_iso,
+            'lastSuccessAt': now_iso if failures == 0 else None,
+            'healthy': failures == 0,
+            'catalogUpdatedAt': catalog_updated_at,
+            'years': sorted(by_year.keys()),
+            'lastRunYears': mirrored_years,
+            'failures': failures,
+        }
+        container.put('mirror-status.json', json.dumps(status_payload, ensure_ascii=False).encode('utf-8'),
+                      'application/json; charset=utf-8')
+    except Exception as error:
+        log(f'WARN mirror-status.json: {error}')
     return 1 if failures else 0
 
 
